@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kosh — Knowledge Place for Podcasts, Speeches & Deep Ideas</title>
+  <meta
+    name="description"
+    content="An India-first knowledge engine and editorial reading sanctuary that distills podcasts, speeches, Davos talks, and foundational learning into clear summaries, transcripts, and personal notes."
+  />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="reading-progress" class="reading-progress" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <!-- Mobile backdrop -->
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+    <!-- Left Editorial Navigation Rail -->
+    <aside id="sidebar" class="sidebar" aria-label="Primary Navigation">
+      <div class="sidebar-header">
+        <a href="#brief" id="brand-home-link" class="brand" data-nav="brief">
+          <span class="brand-mark" aria-hidden="true">K</span>
+          <span class="brand-text">
+            <span class="brand-name">Kosh</span>
+            <span class="brand-tagline">Knowledge Place</span>
+          </span>
+        </a>
+        <button id="close-sidebar-btn" class="icon-btn mobile-only" aria-label="Close navigation">
+          &times;
+        </button>
+      </div>
+
+      <p class="ethos-line">Learning the boring things to make beautiful work.</p>
+
+      <nav class="nav-group" aria-label="Views">
+        <button id="nav-brief" class="nav-item active" data-nav="brief">
+          <span class="nav-label">Daily Brief</span>
+          <span id="badge-unread" class="nav-count">0</span>
+        </button>
+        <button id="nav-patterns" class="nav-item" data-nav="patterns">
+          <span class="nav-label">Emerging Patterns</span>
+          <span id="badge-patterns" class="nav-count">0</span>
+        </button>
+        <button id="nav-feed" class="nav-item" data-nav="feed">
+          <span class="nav-label">All Entries</span>
+          <span id="badge-total" class="nav-count">0</span>
+        </button>
+        <button id="nav-radar" class="nav-item" data-nav="radar">
+          <span class="nav-label">10K Channel Radar</span>
+          <span id="badge-radar" class="nav-count">0</span>
+        </button>
+        <button id="nav-sources" class="nav-item" data-nav="sources">
+          <span class="nav-label">Sources &amp; Watches</span>
+          <span id="badge-sources" class="nav-count">0</span>
+        </button>
+        <button id="nav-library" class="nav-item" data-nav="library">
+          <span class="nav-label">My Library &amp; Notes</span>
+          <span id="badge-library" class="nav-count">0</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-section">
+        <div class="section-eyebrow">Focus Lens</div>
+        <div class="region-toggle" role="group" aria-label="Region focus">
+          <button id="region-all" class="region-btn active" data-region="all">All</button>
+          <button id="region-india" class="region-btn" data-region="india">India</button>
+          <button id="region-global" class="region-btn" data-region="global">Global</button>
+        </div>
+      </div>
+
+      <div class="sidebar-section sidebar-categories">
+        <div class="section-eyebrow">Categories</div>
+        <div id="category-list" class="category-list">
+          <!-- Populated dynamically -->
+        </div>
+      </div>
+
+      <div class="sidebar-footer">
+        <div id="distill-stat" class="distill-stat">
+          <span class="mono-label">Distillation</span>
+          <span id="distill-stat-value" class="distill-value">—</span>
+        </div>
+        <div class="shortcut-hints" aria-hidden="true">
+          <span><kbd>/</kbd> Search</span>
+          <span><kbd>N</kbd> Add</span>
+          <span><kbd>D</kbd> Theme</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="open-sidebar-btn" class="icon-btn mobile-only" aria-label="Open navigation">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <line x1="3" y1="6" x2="21" y2="6"></line>
+              <line x1="3" y1="12" x2="21" y2="12"></line>
+              <line x1="3" y1="18" x2="21" y2="18"></line>
+            </svg>
+          </button>
+
+          <form id="search-form" class="search-wrap" role="search">
+            <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="8"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <input
+              id="global-search-input"
+              type="search"
+              placeholder="Search titles, takeaways, mental models, or full transcripts…"
+              autocomplete="off"
+              aria-label="Search knowledge base"
+            />
+            <button id="clear-search-btn" type="button" class="clear-search-btn" hidden aria-label="Clear search">
+              &times;
+            </button>
+          </form>
+        </div>
+
+        <div class="topbar-actions">
+          <button id="theme-toggle-btn" class="btn btn-ghost" type="button" aria-label="Toggle dark paper mode">
+            <span id="theme-toggle-label">Dark Paper</span>
+          </button>
+          <button id="open-add-modal-btn" class="btn btn-primary" type="button">
+            + Add Content
+          </button>
+        </div>
+      </header>
+
+      <main id="main-content" class="main-content" tabindex="-1">
+        <!-- View rendered dynamically by app.js -->
+        <div class="loading-state">Loading your Knowledge Place…</div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Add Content / Source Modal -->
+  <div id="add-modal" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="add-modal-title">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <div>
+          <h2 id="add-modal-title" class="modal-title">Add to Kosh</h2>
+          <p class="modal-subtitle">Save an individual talk/URL or register a channel, podcast, or daily keyword watch.</p>
+        </div>
+        <button id="close-add-modal-btn" class="icon-btn" type="button" aria-label="Close dialog">&times;</button>
+      </div>
+
+      <div class="modal-tabs" role="tablist">
+        <button id="modal-tab-entry" class="modal-tab active" role="tab" aria-selected="true" data-modal-tab="entry">
+          Add Talk / URL
+        </button>
+        <button id="modal-tab-source" class="modal-tab" role="tab" aria-selected="false" data-modal-tab="source">
+          Add Channel / Podcast / Keyword
+        </button>
+      </div>
+
+      <!-- Entry Form -->
+      <form id="create-entry-form" class="modal-form">
+        <div class="form-grid-2">
+          <label class="field">
+            <span>Title *</span>
+            <input id="entry-title-input" name="title" type="text" required placeholder="e.g., India's Energy Transition & Grid Storage" />
+          </label>
+          <label class="field">
+            <span>Source URL (YouTube / Podcast / Speech)</span>
+            <input id="entry-url-input" name="url" type="url" placeholder="https://youtube.com/watch?v=..." />
+          </label>
+        </div>
+
+        <div class="form-grid-3">
+          <label class="field">
+            <span>Speaker / Host</span>
+            <input id="entry-speaker-input" name="speaker" type="text" placeholder="e.g., Dr. Raghuram Rajan" />
+          </label>
+          <label class="field">
+            <span>Organization / Show</span>
+            <input id="entry-org-input" name="organization" type="text" placeholder="e.g., Ideas of India / Davos" />
+          </label>
+          <label class="field">
+            <span>Duration (minutes)</span>
+            <input id="entry-duration-input" name="duration_minutes" type="number" min="0" value="45" />
+          </label>
+        </div>
+
+        <div class="form-grid-3">
+          <label class="field">
+            <span>Region</span>
+            <select id="entry-region-select" name="region">
+              <option value="india">India Focus</option>
+              <option value="global">Global</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Category</span>
+            <select id="entry-category-select" name="category_slug"></select>
+          </label>
+          <label class="field">
+            <span>Format</span>
+            <select id="entry-type-select" name="media_type">
+              <option value="podcast">Podcast</option>
+              <option value="speech">Speech / Keynote</option>
+              <option value="lecture">Lecture</option>
+              <option value="interview">Interview</option>
+              <option value="clip">Video Clip</option>
+            </select>
+          </label>
+        </div>
+
+        <label class="field">
+          <span>TL;DR (2–3 sentences)</span>
+          <textarea id="entry-tldr-input" name="tldr" rows="2" placeholder="Leave blank to queue for future auto-summarization, or paste your summary now…"></textarea>
+        </label>
+
+        <label class="field">
+          <span>Key Takeaways (one per line)</span>
+          <textarea id="entry-takeaways-input" name="takeaways" rows="3" placeholder="First key takeaway&#10;Second key takeaway"></textarea>
+        </label>
+
+        <label class="field">
+          <span>Transcript or Deep Notes (searchable via FTS5)</span>
+          <textarea id="entry-transcript-input" name="transcript_text" rows="4" placeholder="Paste raw transcript or detailed reading notes…"></textarea>
+        </label>
+
+        <label class="field">
+          <span>Tags (comma-separated)</span>
+          <input id="entry-tags-input" name="tags" type="text" placeholder="india, semiconductors, energy, davos" />
+        </label>
+
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close-modal>Cancel</button>
+          <button id="submit-entry-btn" type="submit" class="btn btn-primary">Save Entry</button>
+        </div>
+      </form>
+
+      <!-- Source Form -->
+      <form id="create-source-form" class="modal-form" hidden>
+        <div class="form-grid-2">
+          <label class="field">
+            <span>Source Name *</span>
+            <input id="source-name-input" name="name" type="text" required placeholder="e.g., Carnegie India Podcast or 'India Space Tech' Watch" />
+          </label>
+          <label class="field">
+            <span>Source Type</span>
+            <select id="source-type-select" name="source_type">
+              <option value="youtube_channel">YouTube Channel</option>
+              <option value="podcast_rss">Podcast RSS Feed</option>
+              <option value="event_feed">Event / Forum Feed (Davos, Raisina)</option>
+              <option value="keyword_watch">Daily Keyword Discovery Watch</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="form-grid-2">
+          <label class="field">
+            <span>Channel / Website URL</span>
+            <input id="source-url-input" name="url" type="url" placeholder="https://www.youtube.com/@..." />
+          </label>
+          <label class="field">
+            <span>RSS / Atom Feed URL (optional)</span>
+            <input id="source-feed-input" name="feed_url" type="url" placeholder="https://.../rss" />
+          </label>
+        </div>
+
+        <div class="form-grid-2">
+          <label class="field">
+            <span>Region</span>
+            <select id="source-region-select" name="region">
+              <option value="india">India Focus</option>
+              <option value="global">Global</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Default Category</span>
+            <select id="source-category-select" name="category_slug"></select>
+          </label>
+        </div>
+
+        <label class="field">
+          <span>Discovery Keywords (comma-separated)</span>
+          <input id="source-keywords-input" name="keywords" type="text" placeholder="India defense manufacturing, RBI policy, Davos speech" />
+        </label>
+
+        <label class="field">
+          <span>Why follow this source?</span>
+          <textarea id="source-desc-input" name="description" rows="2" placeholder="What unique value or perspective does this source add?"></textarea>
+        </label>
+
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close-modal>Cancel</button>
+          <button id="submit-source-btn" type="submit" class="btn btn-primary">Add Source</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast notification -->
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
