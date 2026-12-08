@@ -1,0 +1,25 @@
+{
+  "last_run_at": "2026-12-08T14:42:11Z",
+  "added_today": 300,
+  "added_india": 171,
+  "added_global": 129,
+  "target_min": 100,
+  "target_max": 300,
+  "queries_tried": 6,
+  "total_searched_queries": 6,
+  "total_channels": 10300,
+  "total_india": 5171,
+  "total_global": 5129,
+  "needs_attention": false,
+  "alert_message": "",
+  "history": [
+    {
+      "run_at": "2026-12-08T14:42:11Z",
+      "added_total": 300,
+      "added_india": 171,
+      "added_global": 129,
+      "queries_tried": 6,
+      "needs_attention": false
+    }
+  ]
+}

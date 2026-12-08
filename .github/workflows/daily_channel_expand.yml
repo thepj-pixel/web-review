@@ -1,0 +1,92 @@
+name: Kosh Daily New Channel Discovery (+100 to +500/day)
+
+on:
+  schedule:
+    # Runs once daily at 07:00 IST (01:30 UTC)
+    - cron: "30 1 * * *"
+  workflow_dispatch:
+    inputs:
+      min_new:
+        description: "Minimum new channels expected (triggers alert if below)"
+        required: false
+        default: "100"
+      max_new:
+        description: "Maximum new channels to add in this run"
+        required: false
+        default: "500"
+
+concurrency:
+  group: kosh-pages-publish
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  expand-channels:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Hydrate SQLite catalog from committed docs/data/
+        run: python3 -m backend.site_exporter --hydrate
+
+      - name: Discover 100–500 brand-new non-repeating India & Global channels
+        env:
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          ENABLE_GOOGLE_AI: "false"
+        run: |
+          python3 -m backend.channel_expander \
+            --min-new "${{ github.event.inputs.min_new || '100' }}" \
+            --max-new "${{ github.event.inputs.max_new || '500' }}"
+
+      - name: Export updated channel catalog & discovery status to docs/
+        run: python3 -m backend.site_exporter
+
+      - name: Commit & push expanded channel catalog
+        run: |
+          git config user.name "kosh-bot"
+          git config user.email "kosh-bot@users.noreply.github.com"
+          git add docs/
+          if git diff --cached --quiet; then
+            echo "No new channels to commit."
+          else
+            git commit -m "channels: daily non-repeating India & Global catalog expansion"
+            git pull --rebase origin main
+            git push
+          fi
+
+      - name: Alert via GitHub Issue if fewer than target new channels were found
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'EOF'
+          import json, subprocess
+          from pathlib import Path
+          status = json.loads(Path("docs/data/discovery_status.json").read_text(encoding="utf-8"))
+          if status.get("needs_attention"):
+              title = f"[Kosh Alert] Daily channel discovery found only {status['added_today']} new channels (target {status['target_min']}–{status['target_max']})"
+              body = (
+                  f"{status['alert_message']}\n\n"
+                  f"- **Run time (UTC):** {status['last_run_at']}\n"
+                  f"- **Added India:** {status['added_india']}\n"
+                  f"- **Added Global:** {status['added_global']}\n"
+                  f"- **Catalog Total:** {status['total_channels']:,} ({status['total_india']:,} India / {status['total_global']:,} Global)\n"
+                  f"- **Queries tried:** {status['queries_tried']}\n"
+              )
+              subprocess.run(["gh", "issue", "create", "--title", title, "--body", body], check=False)
+          else:
+              print(f"Healthy expansion: +{status['added_today']} new unique channels.")
+          EOF

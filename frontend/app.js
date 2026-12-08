@@ -1,13 +1,37 @@
 /**
  * Kosh — Editorial Knowledge Place Frontend
  * Dual-mode ES6 client:
- *   - Server mode: FastAPI + SQLite FTS5 + NVIDIA/OpenRouter/Groq AI (`/api/...`)
- *   - Static mode: GitHub Pages (`./data/*.json`) + browser localStorage overlay
+ *   - Server mode: FastAPI + SQLite FTS5 + NVIDIA 550B / OpenRouter / Groq (`/api/...`)
+ *   - Static mode: GitHub Pages (`./data/*.json`) + localStorage notes/bookmarks
+ *                  + optional browser-only OpenRouter/Groq key for live Topic & Talk Chat
  */
+
+const FONT_SIZES = ["sm", "md", "lg", "xl"];
+
+const BROWSER_PROVIDERS = {
+  openrouter: {
+    label: "OpenRouter Free (Nemotron 3 Ultra 550B)",
+    url: "https://openrouter.ai/api/v1/chat/completions",
+    model: "nvidia/nemotron-3-ultra-550b-a55b:free",
+    placeholder: "sk-or-v1-...",
+  },
+  openrouter_fast: {
+    label: "OpenRouter Free (Nemotron 3.5 Lightning)",
+    url: "https://openrouter.ai/api/v1/chat/completions",
+    model: "nvidia/nemotron-3.5-lightning:free",
+    placeholder: "sk-or-v1-...",
+  },
+  groq: {
+    label: "Groq Free (GPT-OSS 120B — Ultra Fast)",
+    url: "https://api.groq.com/openai/v1/chat/completions",
+    model: "openai/gpt-oss-120b",
+    placeholder: "gsk_...",
+  },
+};
 
 const state = {
   mode: "server", // "server" | "static"
-  view: "brief", // brief | patterns | feed | radar | reader | sources | library
+  view: "brief", // brief | patterns | chat | feed | radar | reader | sources | library
   previousView: "brief",
   region: "all", // all | india | global
   category: "all",
@@ -20,24 +44,31 @@ const state = {
   libraryTab: "bookmarks", // bookmarks | notes
   notesQuery: "",
   readerTab: "brief", // brief | transcript | ask | notes
+  readerFont: localStorage.getItem("kosh_reader_font") || "md",
   transcriptFilter: "",
   currentEntryId: null,
   currentEntry: null,
+  // Chat (multi-turn per entry + global topic chat)
   aiStatus: null,
   selectedProvider: "",
-  aiAnswer: null,
   aiLoading: false,
-  // Radar (10K channel directory)
-  radarRegion: "india", // india | global | all
+  entryChats: {}, // { [entryId]: [{role, content, meta}] }
+  topicChatCategory: "all",
+  topicChatRegion: "all",
+  topicChatMessages: [],
+  topicChatSources: [],
+  // Radar (10K+ channel directory)
+  radarRegion: "india",
   radarCategory: "all",
-  radarPlatform: "all", // all | youtube | podcast_rss
-  radarTier: "all", // all | tier1_core | tier2_radar
+  radarPlatform: "all",
+  radarTier: "all",
   radarQuery: "",
   radarPage: 0,
   radarPageSize: 60,
   radarTotal: 0,
   radarItems: [],
   radarStats: null,
+  discoveryStatus: null,
   // Data
   categories: [],
   stats: null,
@@ -48,7 +79,6 @@ const state = {
   notes: [],
 };
 
-// Static-mode caches & localStorage overlay
 const staticCache = {
   entries: null,
   sources: null,
@@ -58,7 +88,7 @@ const staticCache = {
   entryDetails: new Map(),
 };
 
-function loadLocalOverlay(key, fallback) {
+function loadLocal(key, fallback) {
   try {
     const raw = localStorage.getItem(key);
     return raw ? JSON.parse(raw) : fallback;
@@ -67,7 +97,7 @@ function loadLocalOverlay(key, fallback) {
   }
 }
 
-function saveLocalOverlay(key, value) {
+function saveLocal(key, value) {
   try {
     localStorage.setItem(key, JSON.stringify(value));
   } catch {
@@ -76,10 +106,11 @@ function saveLocalOverlay(key, value) {
 }
 
 const localPrefs = {
-  flags: loadLocalOverlay("kosh_entry_flags_v1", {}), // { [id]: { is_read, is_bookmarked } }
-  notes: loadLocalOverlay("kosh_local_notes_v1", []),
-  customEntries: loadLocalOverlay("kosh_local_entries_v1", []),
-  customSources: loadLocalOverlay("kosh_local_sources_v1", []),
+  flags: loadLocal("kosh_entry_flags_v1", {}),
+  notes: loadLocal("kosh_local_notes_v1", []),
+  customEntries: loadLocal("kosh_local_entries_v1", []),
+  customSources: loadLocal("kosh_local_sources_v1", []),
+  browserAI: loadLocal("kosh_browser_ai_v1", { provider: "groq", apiKey: "" }),
 };
 
 function applyLocalFlags(entry) {
@@ -123,7 +154,7 @@ async function detectMode() {
       }
     }
   } catch {
-    // fallback to static GitHub Pages mode
+    // static GitHub Pages mode
   }
   state.mode = "static";
 }
@@ -172,7 +203,7 @@ async function getStaticChannels(region) {
   return [...ind, ...glb];
 }
 
-// ---------- Formatting Helpers ----------
+// ---------- Formatting, Clipboard & Export Helpers ----------
 
 function escapeHtml(str) {
   return String(str ?? "")
@@ -222,6 +253,18 @@ function formatDate(iso) {
   return dt.toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
 }
 
+function formatDateTimeShort(iso) {
+  if (!iso) return "";
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso;
+  return dt.toLocaleString("en-IN", {
+    day: "numeric",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 function renderMarkdown(md) {
   if (!md || !md.trim()) return "";
   const lines = md.replace(/\r\n/g, "\n").split("\n");
@@ -243,13 +286,9 @@ function renderMarkdown(md) {
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!line) { closeLists(); continue; }
-    if (line.startsWith("### ")) {
-      closeLists();
-      html.push(`<h3>${formatInline(line.slice(4))}</h3>`);
-    } else if (line.startsWith("## ")) {
-      closeLists();
-      html.push(`<h3>${formatInline(line.slice(3))}</h3>`);
-    } else if (/^[-*]\s+/.test(line)) {
+    if (line.startsWith("### ")) { closeLists(); html.push(`<h3>${formatInline(line.slice(4))}</h3>`); }
+    else if (line.startsWith("## ")) { closeLists(); html.push(`<h3>${formatInline(line.slice(3))}</h3>`); }
+    else if (/^[-*]\s+/.test(line)) {
       if (inOl) { html.push("</ol>"); inOl = false; }
       if (!inUl) { html.push("<ul>"); inUl = true; }
       html.push(`<li>${formatInline(line.replace(/^[-*]\s+/, ""))}</li>`);
@@ -264,6 +303,88 @@ function renderMarkdown(md) {
   }
   closeLists();
   return html.join("\n");
+}
+
+async function copyText(text, successMsg = "Copied to clipboard.") {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(successMsg);
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    document.body.removeChild(ta);
+    showToast(successMsg);
+  }
+}
+
+function buildSummaryMarkdown(entry, { includeNotes = false } = {}) {
+  const lines = [
+    `# ${entry.title}`,
+    "",
+    `- **Speaker / Show:** ${[entry.speaker, entry.organization].filter(Boolean).join(" — ") || "—"}`,
+    `- **Region & Topic:** ${entry.region === "india" ? "India Focus" : "Global Lens"} · ${entry.category_name || categoryNameBySlug(entry.category_slug)}`,
+    `- **Published:** ${entry.published_at || "—"} · ${formatDuration(entry.duration_seconds)} talk (${entry.read_time_minutes} min read)`,
+    entry.url ? `- **Original Source:** ${entry.url}` : "",
+    "",
+  ].filter((x) => x !== "");
+
+  if (entry.tldr) {
+    lines.push("## TL;DR", "", entry.tldr, "");
+  }
+  if (entry.key_takeaways?.length) {
+    lines.push("## Key Takeaways", "", ...entry.key_takeaways.map((t) => `- ${t}`), "");
+  }
+  if (entry.mental_models?.length) {
+    lines.push("## Mental Models & Boring Fundamentals", "", ...entry.mental_models.map((m) => `- ${m}`), "");
+  }
+  if (entry.contrarian_takes?.length) {
+    lines.push("## Contrarian Takes", "", ...entry.contrarian_takes.map((c) => `- ${c}`), "");
+  }
+  if (entry.summary_markdown) {
+    lines.push("## Deep-Dive Brief", "", entry.summary_markdown, "");
+  }
+  if (entry.notable_quotes?.length) {
+    lines.push(
+      "## Notable Quotes",
+      "",
+      ...entry.notable_quotes.map((q) => `> “${q.quote}” — ${q.speaker || entry.speaker || "Speaker"}`),
+      ""
+    );
+  }
+  if (includeNotes && entry.notes?.length) {
+    lines.push(
+      "## My Notes & Highlights",
+      "",
+      ...entry.notes.map((n) =>
+        [
+          n.highlight_text ? `> “${n.highlight_text}”` : "",
+          n.note_text ? `- ${n.note_text}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n")
+      ),
+      ""
+    );
+  }
+  return lines.join("\n").trim() + "\n";
+}
+
+function downloadMarkdown(filename, content) {
+  const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  showToast(`Downloaded ${filename}`);
 }
 
 function sourceTypeLabel(type) {
@@ -287,7 +408,7 @@ function mediaTypeLabel(type) {
 }
 
 function categoryNameBySlug(slug) {
-  return state.categories.find((c) => c.slug === slug)?.name || slug;
+  return state.categories.find((c) => c.slug === slug)?.name || slug || "General";
 }
 
 let toastTimer = null;
@@ -299,7 +420,62 @@ function showToast(message) {
   toastTimer = setTimeout(() => { el.hidden = true; }, 2800);
 }
 
-// ---------- Theme ----------
+// ---------- Direct Browser AI Chat (OpenRouter Free / Groq Free) ----------
+
+async function callBrowserLLM(messages) {
+  const cfg = localPrefs.browserAI || {};
+  const spec = BROWSER_PROVIDERS[cfg.provider] || BROWSER_PROVIDERS.groq;
+  const key = (cfg.apiKey || "").trim();
+  if (!key) {
+    throw new Error(
+      "Paste your free OpenRouter or Groq API key in the bar above (stored only in your browser) to chat live on GitHub Pages."
+    );
+  }
+  const headers = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${key}`,
+  };
+  if (cfg.provider?.startsWith("openrouter")) {
+    headers["HTTP-Referer"] = window.location.href;
+    headers["X-Title"] = "Kosh Knowledge Place";
+  }
+  const res = await fetch(spec.url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      model: spec.model,
+      messages,
+      temperature: 0.3,
+      max_tokens: 1600,
+    }),
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`${spec.label} error (HTTP ${res.status}): ${errText.slice(0, 140)}`);
+  }
+  const data = await res.json();
+  const content = data?.choices?.[0]?.message?.content?.trim();
+  if (!content) throw new Error("Empty model reply — try asking again or switching provider.");
+  return { answer: content, provider_label: spec.label, model: spec.model };
+}
+
+function buildEntryContextText(entry) {
+  return [
+    `Title: ${entry.title}`,
+    `Speaker: ${entry.speaker || "Unknown"} (${entry.organization || ""})`,
+    `Region: ${entry.region} | Category: ${entry.category_name || categoryNameBySlug(entry.category_slug)}`,
+    entry.tldr ? `TL;DR: ${entry.tldr}` : "",
+    entry.key_takeaways?.length ? `Key Takeaways:\n- ${entry.key_takeaways.join("\n- ")}` : "",
+    entry.mental_models?.length ? `Mental Models:\n- ${entry.mental_models.join("\n- ")}` : "",
+    entry.contrarian_takes?.length ? `Contrarian Takes:\n- ${entry.contrarian_takes.join("\n- ")}` : "",
+    entry.summary_markdown ? `Deep-Dive Summary:\n${entry.summary_markdown}` : "",
+    entry.transcript_text ? `Transcript:\n${entry.transcript_text.slice(0, 12000)}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+// ---------- Theme & Hash Routing ----------
 
 function initTheme() {
   applyTheme(localStorage.getItem("kosh_theme") || "light");
@@ -313,8 +489,35 @@ function applyTheme(theme) {
 }
 
 function toggleTheme() {
-  const current = document.documentElement.getAttribute("data-theme") || "light";
-  applyTheme(current === "dark" ? "light" : "dark");
+  applyTheme((document.documentElement.getAttribute("data-theme") || "light") === "dark" ? "light" : "dark");
+}
+
+function syncHashFromState() {
+  const target =
+    state.view === "reader" && state.currentEntryId
+      ? `#entry/${state.currentEntryId}`
+      : `#${state.view}`;
+  if (window.location.hash !== target) {
+    history.replaceState(null, "", target);
+  }
+}
+
+function applyHashToState() {
+  const hash = (window.location.hash || "").replace(/^#/, "");
+  if (!hash) return;
+  if (hash.startsWith("entry/")) {
+    const id = Number(hash.slice(6));
+    if (id) {
+      state.currentEntryId = id;
+      state.view = "reader";
+    }
+    return;
+  }
+  const valid = ["brief", "patterns", "chat", "feed", "radar", "sources", "library"];
+  if (valid.includes(hash)) {
+    state.view = hash;
+    state.currentEntryId = null;
+  }
 }
 
 // ---------- Unified Data Loaders ----------
@@ -333,26 +536,27 @@ async function refreshMetadata() {
     state.aiStatus = aiStatus;
     state.radarStats = radarStats;
     state.patterns = patterns;
+    state.discoveryStatus = await fetchJson("/static/../docs/data/discovery_status.json").catch(() => null);
   } else {
-    const [categories, stats, radarStats, patterns] = await Promise.all([
+    const [categories, stats, radarStats, patterns, discStatus] = await Promise.all([
       fetchJson("./data/categories.json"),
       fetchJson("./data/stats.json"),
       fetchJson("./data/channels_stats.json").catch(() => null),
       fetchJson("./data/patterns.json").catch(() => null),
+      fetchJson("./data/discovery_status.json").catch(() => null),
     ]);
     const allEntries = await getStaticEntries();
-    const bookmarked = allEntries.filter((e) => e.is_bookmarked).length;
-    const unread = allEntries.filter((e) => !e.is_read).length;
     state.categories = categories;
     state.stats = {
       ...stats,
       total_entries: allEntries.length,
-      unread_entries: unread,
-      bookmarked_entries: bookmarked,
+      unread_entries: allEntries.filter((e) => !e.is_read).length,
+      bookmarked_entries: allEntries.filter((e) => e.is_bookmarked).length,
       total_notes: (stats.total_notes || 0) + localPrefs.notes.length,
     };
     state.radarStats = radarStats || stats.channel_directory || null;
     state.patterns = patterns;
+    state.discoveryStatus = discStatus;
     state.aiStatus = null;
   }
   renderSidebarMetadata();
@@ -362,7 +566,8 @@ async function refreshMetadata() {
 function searchStaticEntries(allEntries, query) {
   const q = query.trim().toLowerCase();
   if (!q) return allEntries;
-  const results = [];
+  const tokens = q.split(/\s+/).filter((t) => t.length >= 2);
+  const scored = [];
   for (const e of allEntries) {
     const fields = [
       e.title,
@@ -374,37 +579,42 @@ function searchStaticEntries(allEntries, query) {
       ...(e.tags || []),
       e.transcript_preview || "",
     ].filter(Boolean);
-    let snippet = "";
-    let matched = false;
-    for (const f of fields) {
-      const idx = f.toLowerCase().indexOf(q);
-      if (idx !== -1) {
-        matched = true;
-        const start = Math.max(0, idx - 50);
-        const end = Math.min(f.length, idx + q.length + 80);
-        const raw = (start > 0 ? "… " : "") + f.slice(start, end) + (end < f.length ? " …" : "");
-        const re = new RegExp(`(${q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "ig");
-        snippet = escapeHtml(raw).replace(re, "<mark>$1</mark>");
-        break;
-      }
+    const haystack = fields.join(" ").toLowerCase();
+    let score = 0;
+    if (haystack.includes(q)) score += 5;
+    for (const tok of tokens) {
+      if (haystack.includes(tok)) score += 1;
     }
-    if (matched) results.push({ ...e, match_snippet: snippet });
+    if (score > 0) {
+      let snippet = "";
+      for (const f of fields) {
+        const idx = f.toLowerCase().indexOf(tokens[0] || q);
+        if (idx !== -1) {
+          const start = Math.max(0, idx - 50);
+          const end = Math.min(f.length, idx + 110);
+          const raw = (start > 0 ? "… " : "") + f.slice(start, end) + (end < f.length ? " …" : "");
+          const re = new RegExp(`(${(tokens[0] || q).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "ig");
+          snippet = escapeHtml(raw).replace(re, "<mark>$1</mark>");
+          break;
+        }
+      }
+      scored.push({ entry: { ...e, match_snippet: snippet }, score });
+    }
   }
-  return results;
+  scored.sort((a, b) => b.score - a.score);
+  return scored.map((s) => s.entry);
 }
 
 async function loadCurrentView() {
   const main = document.getElementById("main-content");
+  syncHashFromState();
   try {
     if (state.view === "brief") {
       if (state.mode === "server") {
         state.digest = await fetchJson("/api/digest");
       } else {
         const d = await fetchJson("./data/digest.json");
-        state.digest = {
-          ...d,
-          entries: (d.entries || []).map(applyLocalFlags),
-        };
+        state.digest = { ...d, entries: (d.entries || []).map(applyLocalFlags) };
       }
       renderBriefView();
     } else if (state.view === "patterns") {
@@ -413,6 +623,9 @@ async function loadCurrentView() {
           ? await fetchJson("/api/patterns")
           : await fetchJson("./data/patterns.json");
       renderPatternsView();
+    } else if (state.view === "chat") {
+      if (state.mode === "static") await getStaticEntries();
+      renderTopicChatView();
     } else if (state.view === "feed") {
       if (state.mode === "server") {
         const params = new URLSearchParams();
@@ -443,10 +656,7 @@ async function loadCurrentView() {
     } else if (state.view === "radar") {
       const offset = state.radarPage * state.radarPageSize;
       if (state.mode === "server") {
-        const params = new URLSearchParams({
-          limit: String(state.radarPageSize),
-          offset: String(offset),
-        });
+        const params = new URLSearchParams({ limit: String(state.radarPageSize), offset: String(offset) });
         if (state.radarRegion !== "all") params.set("region", state.radarRegion);
         if (state.radarCategory !== "all") params.set("category", state.radarCategory);
         if (state.radarPlatform !== "all") params.set("platform", state.radarPlatform);
@@ -601,14 +811,8 @@ function populateModalCategorySelects() {
     .join("");
   const entrySelect = document.getElementById("entry-category-select");
   const sourceSelect = document.getElementById("source-category-select");
-  if (entrySelect && !entrySelect.dataset.loaded) {
-    entrySelect.innerHTML = options;
-    entrySelect.dataset.loaded = "1";
-  }
-  if (sourceSelect && !sourceSelect.dataset.loaded) {
-    sourceSelect.innerHTML = options;
-    sourceSelect.dataset.loaded = "1";
-  }
+  if (entrySelect && !entrySelect.dataset.loaded) { entrySelect.innerHTML = options; entrySelect.dataset.loaded = "1"; }
+  if (sourceSelect && !sourceSelect.dataset.loaded) { sourceSelect.innerHTML = options; sourceSelect.dataset.loaded = "1"; }
 }
 
 // ---------- Entry Card ----------
@@ -618,10 +822,6 @@ function renderEntryCard(entry, { isBrief = false } = {}) {
     entry.region === "india"
       ? `<span class="badge badge-india">India</span>`
       : `<span class="badge badge-global">Global</span>`;
-  const statusBadge =
-    entry.status === "queued"
-      ? `<span class="badge badge-status-queued">Queued</span>`
-      : "";
   const firstTakeaway = entry.key_takeaways?.[0];
 
   return `
@@ -631,7 +831,6 @@ function renderEntryCard(entry, { isBrief = false } = {}) {
           ${regionBadge}
           ${entry.category_name ? `<span class="badge badge-neutral">${escapeHtml(entry.category_name)}</span>` : ""}
           <span class="badge badge-neutral">${escapeHtml(mediaTypeLabel(entry.media_type))}</span>
-          ${statusBadge}
         </div>
         <div class="mono-meta">
           ${formatDate(entry.published_at)} · ${formatDuration(entry.duration_seconds)} → <strong>${entry.read_time_minutes} min read</strong>
@@ -671,14 +870,13 @@ function renderEntryCard(entry, { isBrief = false } = {}) {
       <div class="entry-footer">
         <div class="tag-row">
           ${(entry.tags || [])
-            .slice(0, 5)
-            .map(
-              (t) =>
-                `<button class="tag-chip" data-filter-tag="${escapeHtml(t)}">#${escapeHtml(t)}</button>`
-            )
+            .slice(0, 4)
+            .map((t) => `<button class="tag-chip" data-filter-tag="${escapeHtml(t)}">#${escapeHtml(t)}</button>`)
             .join("")}
         </div>
         <div class="entry-actions">
+          <button class="action-chip" data-copy-card-summary="${entry.id}" title="Copy formatted summary">Copy</button>
+          <button class="action-chip" data-open-entry-chat="${entry.id}" title="Chat about this talk">Chat</button>
           <button class="action-chip ${entry.is_bookmarked ? "active" : ""}" data-toggle-bookmark="${entry.id}">
             ${entry.is_bookmarked ? "Saved" : "Save"}
           </button>
@@ -710,30 +908,36 @@ function renderBriefView() {
   ).toFixed(1);
   const briefReadMins = filteredEntries.reduce((acc, e) => acc + (e.read_time_minutes || 0), 0);
   const radarCount = state.radarStats?.total || 0;
+  const lastSync = s.exported_at ? `Updated ${formatDateTimeShort(s.exported_at)} · Auto-sync every 2 hrs` : "Auto-sync every 2 hrs";
 
   main.innerHTML = `
     <section class="view-header">
       <div>
-        <div class="view-eyebrow">Daily Brief · ${escapeHtml(formatDate(d?.digest_date || ""))}</div>
+        <div class="view-eyebrow">Live Feed · ${escapeHtml(lastSync)}</div>
         <h1 class="view-title">${escapeHtml(d?.title || "Morning Knowledge Brief")}</h1>
         <p class="view-subtitle">${escapeHtml(
           d?.overview || "High-signal talks across India and the world distilled for calm reading."
         )}</p>
       </div>
       <div class="view-header-actions">
-        ${
-          state.mode === "server"
-            ? `<button id="compile-digest-btn" class="btn btn-secondary" type="button">Refresh Brief</button>`
-            : `<button id="open-patterns-btn" class="btn btn-secondary" type="button">View Patterns</button>`
-        }
-        <button id="browse-all-btn" class="btn btn-ghost" type="button">Browse All →</button>
+        <button id="open-chat-btn" class="btn btn-primary" type="button">Topic Chat</button>
+        <button id="browse-all-btn" class="btn btn-secondary" type="button">Browse All →</button>
       </div>
     </section>
+
+    ${
+      state.discoveryStatus?.needs_attention
+        ? `<div class="alert-banner">
+            <strong>Channel Discovery Alert</strong>
+            <p>${escapeHtml(state.discoveryStatus.alert_message)}</p>
+          </div>`
+        : ""
+    }
 
     <section class="metric-strip" aria-label="Knowledge Base Summary">
       <div class="metric-cell">
         <span class="metric-value">${briefHours} hrs</span>
-        <span class="metric-label">Talks in today's brief</span>
+        <span class="metric-label">Talks in current brief</span>
       </div>
       <div class="metric-cell">
         <span class="metric-value">${briefReadMins} min</span>
@@ -745,7 +949,7 @@ function renderBriefView() {
       </div>
       <div class="metric-cell">
         <span class="metric-value">${radarCount.toLocaleString()}</span>
-        <span class="metric-label">Channels in 10K Radar</span>
+        <span class="metric-label">Channels in Radar</span>
       </div>
     </section>
 
@@ -755,28 +959,14 @@ function renderBriefView() {
           ? filteredEntries.map((e) => renderEntryCard(e, { isBrief: true })).join("")
           : `<div class="empty-state">
               <h3>No entries in this focus lens</h3>
-              <p>Switch Focus Lens to All to view today's full briefing.</p>
+              <p>Switch Focus Lens to All to view the full briefing.</p>
             </div>`
       }
     </div>
   `;
 
-  document.getElementById("compile-digest-btn")?.addEventListener("click", handleCompileDigest);
-  document.getElementById("open-patterns-btn")?.addEventListener("click", () => navigate("patterns"));
+  document.getElementById("open-chat-btn")?.addEventListener("click", () => navigate("chat"));
   document.getElementById("browse-all-btn")?.addEventListener("click", () => navigate("feed"));
-}
-
-async function handleCompileDigest() {
-  try {
-    state.digest = await fetchJson("/api/digest/compile", {
-      method: "POST",
-      body: JSON.stringify({ region: state.region, max_entries: 5 }),
-    });
-    renderBriefView();
-    showToast("Compiled a fresh Morning Knowledge Brief.");
-  } catch (err) {
-    showToast(err.message);
-  }
 }
 
 // ---------- View 2: Emerging Patterns ----------
@@ -792,10 +982,13 @@ function renderPatternsView() {
         <div class="view-eyebrow">Cross-Talk Synthesis · ${escapeHtml(formatDate(p?.report_date || ""))}</div>
         <h1 class="view-title">${escapeHtml(p?.headline || "Emerging Patterns Across India & Global Talks")}</h1>
         <p class="view-subtitle">${escapeHtml(
-          p?.summary || "Recurring forces, hidden bottlenecks, and counter-intuitive shifts connecting multiple podcasts, speeches, and lectures."
+          p?.summary || "Recurring forces, hidden bottlenecks, and counter-intuitive shifts connecting multiple talks."
         )}</p>
       </div>
-      ${p?.model_used ? `<span class="badge badge-neutral">${escapeHtml(p.model_used)}</span>` : ""}
+      <div class="view-header-actions">
+        ${items.length ? `<button id="copy-patterns-btn" class="btn btn-secondary btn-sm" type="button">Copy Patterns</button>` : ""}
+        ${p?.model_used ? `<span class="badge badge-neutral">${escapeHtml(p.model_used)}</span>` : ""}
+      </div>
     </section>
 
     <div class="entry-list">
@@ -834,16 +1027,313 @@ function renderPatternsView() {
           `
               )
               .join("")
-          : `<div class="empty-state">
-              <h3>No pattern report synthesized yet</h3>
-              <p>Run the daily discovery &amp; pattern curation pipeline to surface cross-talk patterns.</p>
-            </div>`
+          : `<div class="empty-state"><h3>No pattern report synthesized yet</h3><p>Patterns regenerate automatically with every feed update.</p></div>`
       }
+    </div>
+  `;
+
+  document.getElementById("copy-patterns-btn")?.addEventListener("click", () => {
+    const md = [
+      `# ${p.headline}`,
+      "",
+      p.summary || "",
+      "",
+      ...items.map(
+        (it, i) => `## ${i + 1}. ${it.title} (${it.region_scope || "India & Global"})\n${it.thesis}\n\n**Why it matters:** ${it.why_it_matters || ""}\n`
+      ),
+    ].join("\n");
+    copyText(md, "Copied Emerging Patterns brief!");
+  });
+}
+
+// ---------- View 3: Multi-Turn Topic Chat ----------
+
+function renderBrowserKeyBar() {
+  if (state.mode === "server") {
+    const configured = (state.aiStatus?.providers || []).filter((p) => p.configured);
+    return `
+      <div class="chat-config-bar">
+        <div class="chat-config-row">
+          <span class="mono-label">Backend AI Ready:</span>
+          <select id="server-provider-select">
+            <option value="">Auto Fallback (NVIDIA 550B → Super 120B → Groq)</option>
+            ${configured
+              .map(
+                (p) =>
+                  `<option value="${escapeHtml(p.name)}" ${
+                    state.selectedProvider === p.name ? "selected" : ""
+                  }>${escapeHtml(p.label)} (${escapeHtml(p.model)})</option>`
+              )
+              .join("")}
+          </select>
+        </div>
+      </div>
+    `;
+  }
+  const cfg = localPrefs.browserAI || { provider: "groq", apiKey: "" };
+  const hasKey = Boolean((cfg.apiKey || "").trim());
+  const spec = BROWSER_PROVIDERS[cfg.provider] || BROWSER_PROVIDERS.groq;
+  return `
+    <div class="chat-config-bar">
+      <div class="chat-config-row" style="justify-content:space-between;">
+        <span class="mono-label">Free Direct Browser AI (Key Stays Only in Your Browser)</span>
+        <span class="badge ${hasKey ? "badge-india" : "badge-neutral"}">${hasKey ? "Connected" : "Add Free Key to Chat Live"}</span>
+      </div>
+      <div class="chat-config-row">
+        <select id="browser-provider-select" aria-label="Browser AI Provider">
+          ${Object.entries(BROWSER_PROVIDERS)
+            .map(
+              ([k, v]) =>
+                `<option value="${k}" ${cfg.provider === k ? "selected" : ""}>${escapeHtml(v.label)}</option>`
+            )
+            .join("")}
+        </select>
+        <input
+          id="browser-api-key-input"
+          type="password"
+          value="${escapeHtml(cfg.apiKey || "")}"
+          placeholder="Paste free key (${escapeHtml(spec.placeholder)}) — saved only locally"
+          autocomplete="off"
+        />
+        <button id="save-browser-key-btn" type="button" class="btn btn-secondary btn-sm">Save Key</button>
+        ${hasKey ? `<button id="clear-browser-key-btn" type="button" class="btn btn-danger-ghost btn-sm">Clear</button>` : ""}
+      </div>
     </div>
   `;
 }
 
-// ---------- View 3: All Entries Feed ----------
+function wireBrowserKeyBar(rerenderFn) {
+  document.getElementById("server-provider-select")?.addEventListener("change", (ev) => {
+    state.selectedProvider = ev.target.value;
+  });
+  document.getElementById("browser-provider-select")?.addEventListener("change", (ev) => {
+    localPrefs.browserAI = { ...localPrefs.browserAI, provider: ev.target.value };
+    saveLocal("kosh_browser_ai_v1", localPrefs.browserAI);
+    rerenderFn();
+  });
+  document.getElementById("save-browser-key-btn")?.addEventListener("click", () => {
+    const key = document.getElementById("browser-api-key-input").value.trim();
+    const provider = document.getElementById("browser-provider-select").value;
+    localPrefs.browserAI = { provider, apiKey: key };
+    saveLocal("kosh_browser_ai_v1", localPrefs.browserAI);
+    showToast(key ? "Free API key saved locally in your browser." : "Key cleared.");
+    rerenderFn();
+  });
+  document.getElementById("clear-browser-key-btn")?.addEventListener("click", () => {
+    localPrefs.browserAI = { ...localPrefs.browserAI, apiKey: "" };
+    saveLocal("kosh_browser_ai_v1", localPrefs.browserAI);
+    showToast("Browser API key removed.");
+    rerenderFn();
+  });
+}
+
+function renderTopicChatView() {
+  const main = document.getElementById("main-content");
+  const msgs = state.topicChatMessages;
+  const starterPrompts = [
+    "What boring infrastructure bottlenecks keep showing up across India's growth talks?",
+    "Compare the geopolitics & Davos talks — what's the big pattern for India in 2026?",
+    "Give me 5 actionable mental models from the latest talks that I can apply to my work.",
+    "Summarize the AI & manufacturing talks in simple bullet points I can copy.",
+  ];
+
+  main.innerHTML = `
+    <section class="view-header">
+      <div>
+        <div class="view-eyebrow">Interactive Knowledge Studio</div>
+        <h1 class="view-title">Chat About Any Topic</h1>
+        <p class="view-subtitle">
+          Ask questions across all distilled podcasts, Davos speeches, and lectures — grounded in your Kosh library with clickable source citations and one-click copy.
+        </p>
+      </div>
+      <div class="view-header-actions">
+        ${msgs.length ? `<button id="clear-topic-chat-btn" class="btn btn-ghost btn-sm" type="button">New Chat</button>` : ""}
+      </div>
+    </section>
+
+    <div class="chat-panel">
+      ${renderBrowserKeyBar()}
+
+      <div class="filter-bar" style="margin-bottom:0;">
+        <div class="filter-pills">
+          ${[
+            ["all", "All Regions"],
+            ["india", "India Focus"],
+            ["global", "Global Lens"],
+          ]
+            .map(
+              ([v, l]) =>
+                `<button class="pill-btn ${state.topicChatRegion === v ? "active" : ""}" data-tchat-region="${v}">${l}</button>`
+            )
+            .join("")}
+        </div>
+        <select id="tchat-category-select" class="sort-select" aria-label="Filter chat topic">
+          <option value="all" ${state.topicChatCategory === "all" ? "selected" : ""}>All Topics</option>
+          ${state.categories
+            .map(
+              (c) =>
+                `<option value="${escapeHtml(c.slug)}" ${
+                  state.topicChatCategory === c.slug ? "selected" : ""
+                }>${escapeHtml(c.name)}</option>`
+            )
+            .join("")}
+        </select>
+      </div>
+
+      ${
+        !msgs.length
+          ? `<div class="chat-prompt-chips">
+              ${starterPrompts
+                .map((p) => `<button class="action-chip" data-tchat-prompt="${escapeHtml(p)}">${escapeHtml(p)}</button>`)
+                .join("")}
+            </div>`
+          : ""
+      }
+
+      <div class="chat-messages">
+        ${msgs
+          .map(
+            (m, i) => `
+          <div class="chat-bubble ${m.role === "user" ? "chat-bubble-user" : "chat-bubble-assistant"}">
+            <div class="chat-bubble-meta">
+              <span>${m.role === "user" ? "You" : escapeHtml(m.meta || "Kosh AI")}</span>
+            </div>
+            <div class="prose-body">${m.role === "user" ? `<p>${escapeHtml(m.content)}</p>` : renderMarkdown(m.content)}</div>
+            ${
+              m.role === "assistant"
+                ? `<div class="chat-bubble-actions">
+                    <button class="action-chip" data-copy-tchat="${i}">Copy Reply</button>
+                    ${(m.sources || [])
+                      .map((src) => `<button class="action-chip" data-open-entry="${src.id}">Source: ${escapeHtml(src.title.slice(0, 38))}…</button>`)
+                      .join("")}
+                  </div>`
+                : ""
+            }
+          </div>
+        `
+          )
+          .join("")}
+      </div>
+
+      <form id="topic-chat-form" class="chat-composer">
+        <textarea id="topic-chat-input" rows="3" placeholder="Ask anything across your India & Global podcasts, speeches, and patterns…"></textarea>
+        <div class="chat-composer-footer">
+          <button id="copy-topic-context-btn" type="button" class="btn btn-ghost btn-sm">Copy Context Prompt</button>
+          <button type="submit" class="btn btn-primary btn-sm" ${state.aiLoading ? "disabled" : ""}>
+            ${state.aiLoading ? "Thinking…" : "Send Message →"}
+          </button>
+        </div>
+      </form>
+    </div>
+  `;
+
+  wireBrowserKeyBar(renderTopicChatView);
+
+  document.getElementById("clear-topic-chat-btn")?.addEventListener("click", () => {
+    state.topicChatMessages = [];
+    renderTopicChatView();
+  });
+  document.querySelectorAll("[data-tchat-region]").forEach((btn) => {
+    btn.addEventListener("click", () => { state.topicChatRegion = btn.dataset.tchatRegion; renderTopicChatView(); });
+  });
+  document.getElementById("tchat-category-select")?.addEventListener("change", (ev) => {
+    state.topicChatCategory = ev.target.value;
+  });
+  document.querySelectorAll("[data-tchat-prompt]").forEach((btn) => {
+    btn.addEventListener("click", () => sendTopicChatMessage(btn.dataset.tchatPrompt));
+  });
+  document.querySelectorAll("[data-copy-tchat]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const msg = state.topicChatMessages[Number(btn.dataset.copyTchat)];
+      if (msg) copyText(msg.content, "Copied AI reply!");
+    });
+  });
+
+  document.getElementById("copy-topic-context-btn")?.addEventListener("click", async () => {
+    const q = document.getElementById("topic-chat-input").value.trim() || "Synthesize the key patterns across these talks.";
+    const { contextText } = await gatherTopicContext(q);
+    copyText(`Here is context from my Kosh Knowledge Base:\n\n${contextText}\n\nQuestion: ${q}`, "Copied full topic context prompt!");
+  });
+
+  document.getElementById("topic-chat-form")?.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const input = document.getElementById("topic-chat-input");
+    const q = input.value.trim();
+    if (!q) return;
+    input.value = "";
+    sendTopicChatMessage(q);
+  });
+}
+
+async function gatherTopicContext(question) {
+  let pool = state.mode === "server" ? await fetchJson("/api/entries?limit=50") : await getStaticEntries();
+  if (state.topicChatRegion !== "all") pool = pool.filter((e) => e.region === state.topicChatRegion);
+  if (state.topicChatCategory !== "all") pool = pool.filter((e) => e.category_slug === state.topicChatCategory);
+  let matches = searchStaticEntries(pool, question).slice(0, 5);
+  if (!matches.length) matches = pool.slice(0, 5);
+  const contextText = matches
+    .map(
+      (e) =>
+        `## ${e.title} (${e.speaker || ""}, ${e.region.toUpperCase()})\n` +
+        `TL;DR: ${e.tldr || ""}\n` +
+        `Key Takeaways: ${(e.key_takeaways || []).join("; ")}\n` +
+        `Mental Models: ${(e.mental_models || []).join("; ")}\n` +
+        `Excerpt: ${(e.transcript_preview || "").slice(0, 800)}`
+    )
+    .join("\n\n---\n\n");
+  return { matches, contextText };
+}
+
+async function sendTopicChatMessage(question) {
+  state.topicChatMessages.push({ role: "user", content: question });
+  state.aiLoading = true;
+  renderTopicChatView();
+  try {
+    if (state.mode === "server") {
+      const res = await fetchJson("/api/library/ask", {
+        method: "POST",
+        body: JSON.stringify({ question, provider: state.selectedProvider || null }),
+      });
+      state.topicChatMessages.push({
+        role: "assistant",
+        content: res.answer,
+        meta: `${res.provider_label || res.provider} · ${res.model}`,
+        sources: res.sources || [],
+      });
+    } else {
+      const { matches, contextText } = await gatherTopicContext(question);
+      const history = state.topicChatMessages.slice(-6).map((m) => ({ role: m.role, content: m.content }));
+      const messages = [
+        {
+          role: "system",
+          content:
+            "You are Kosh's research partner ('learning the boring things to make beautiful work'). " +
+            "Answer clearly in clean markdown using the provided library talks, highlighting India & Global patterns and practical mental models.\n\n" +
+            `Library Context:\n${contextText}`,
+        },
+        ...history,
+      ];
+      const res = await callBrowserLLM(messages);
+      state.topicChatMessages.push({
+        role: "assistant",
+        content: res.answer,
+        meta: `${res.provider_label}`,
+        sources: matches.map((m) => ({ id: m.id, title: m.title })),
+      });
+    }
+  } catch (err) {
+    state.topicChatMessages.push({
+      role: "assistant",
+      content: `**Could not reach AI provider:** ${err.message}\n\nTip: Paste your free OpenRouter or Groq key above (stored only in your browser) or click **Copy Context Prompt**.`,
+      meta: "Info",
+    });
+  } finally {
+    state.aiLoading = false;
+    renderTopicChatView();
+  }
+}
+
+// ---------- View 4: All Entries Feed ----------
 
 function renderFeedView() {
   const main = document.getElementById("main-content");
@@ -875,36 +1365,19 @@ function renderFeedView() {
       ${
         state.tagFilter
           ? `<div class="view-header-actions">
-              <button id="clear-tag-btn" class="btn btn-secondary btn-sm">Tag: #${escapeHtml(
-                state.tagFilter
-              )} &times;</button>
+              <button id="clear-tag-btn" class="btn btn-secondary btn-sm">Tag: #${escapeHtml(state.tagFilter)} &times;</button>
             </div>`
           : ""
       }
     </section>
 
     <div class="filter-bar">
-      <div class="filter-pills" role="group" aria-label="Format and read filters">
-        ${[
-          ["all", "All"],
-          ["unread", "Unread"],
-          ["bookmarked", "Saved"],
-        ]
-          .map(
-            ([val, label]) =>
-              `<button class="pill-btn ${state.statusFilter === val ? "active" : ""}" data-status-filter="${val}">${label}</button>`
-          )
+      <div class="filter-pills">
+        ${[["all", "All"], ["unread", "Unread"], ["bookmarked", "Saved"]]
+          .map(([v, l]) => `<button class="pill-btn ${state.statusFilter === v ? "active" : ""}" data-status-filter="${v}">${l}</button>`)
           .join("")}
-        ${[
-          ["podcast", "Podcasts"],
-          ["speech", "Speeches"],
-          ["lecture", "Lectures"],
-          ["interview", "Interviews"],
-        ]
-          .map(
-            ([val, label]) =>
-              `<button class="pill-btn ${state.mediaType === val ? "active" : ""}" data-media-filter="${val}">${label}</button>`
-          )
+        ${[["podcast", "Podcasts"], ["speech", "Speeches"], ["lecture", "Lectures"], ["interview", "Interviews"]]
+          .map(([v, l]) => `<button class="pill-btn ${state.mediaType === v ? "active" : ""}" data-media-filter="${v}">${l}</button>`)
           .join("")}
       </div>
 
@@ -928,10 +1401,7 @@ function renderFeedView() {
     </div>
   `;
 
-  document.getElementById("clear-tag-btn")?.addEventListener("click", () => {
-    state.tagFilter = "";
-    loadCurrentView();
-  });
+  document.getElementById("clear-tag-btn")?.addEventListener("click", () => { state.tagFilter = ""; loadCurrentView(); });
   document.querySelectorAll("[data-status-filter]").forEach((btn) => {
     btn.addEventListener("click", () => { state.statusFilter = btn.dataset.statusFilter; loadCurrentView(); });
   });
@@ -942,17 +1412,9 @@ function renderFeedView() {
       loadCurrentView();
     });
   });
-  document.getElementById("feed-sort-select")?.addEventListener("change", (e) => {
-    state.sort = e.target.value;
-    loadCurrentView();
-  });
+  document.getElementById("feed-sort-select")?.addEventListener("change", (e) => { state.sort = e.target.value; loadCurrentView(); });
   document.getElementById("reset-feed-filters-btn")?.addEventListener("click", () => {
-    state.region = "all";
-    state.category = "all";
-    state.mediaType = "all";
-    state.statusFilter = "all";
-    state.tagFilter = "";
-    state.searchQuery = "";
+    state.region = "all"; state.category = "all"; state.mediaType = "all"; state.statusFilter = "all"; state.tagFilter = ""; state.searchQuery = "";
     document.getElementById("global-search-input").value = "";
     document.getElementById("clear-search-btn").hidden = true;
     renderSidebarMetadata();
@@ -960,11 +1422,12 @@ function renderFeedView() {
   });
 }
 
-// ---------- View 4: 10K Channel Radar ----------
+// ---------- View 5: 10K+ Channel Radar ----------
 
 function renderRadarView() {
   const main = document.getElementById("main-content");
   const rs = state.radarStats || { total: 0, india: 0, global: 0, youtube: 0, podcast_rss: 0, tier1_core: 0 };
+  const ds = state.discoveryStatus;
   const totalPages = Math.max(1, Math.ceil(state.radarTotal / state.radarPageSize));
   const startNum = state.radarTotal ? state.radarPage * state.radarPageSize + 1 : 0;
   const endNum = Math.min(state.radarTotal, (state.radarPage + 1) * state.radarPageSize);
@@ -972,18 +1435,35 @@ function renderRadarView() {
   main.innerHTML = `
     <section class="view-header">
       <div>
-        <div class="view-eyebrow">India-First &amp; Global Discovery Radar</div>
-        <h1 class="view-title">10,000-Channel Radar</h1>
+        <div class="view-eyebrow">Daily Expanding Catalog · +100 to +500 New Channels / Day</div>
+        <h1 class="view-title">Channel Radar (${(rs.total || 0).toLocaleString()} Indexed)</h1>
         <p class="view-subtitle">
-          Verified Indian &amp; Global YouTube channels and podcast RSS feeds tracked by the intrigue engine — only standout, thought-provoking talks are pulled and summarized each day.
+          Verified non-repeating Indian &amp; Global YouTube channels and podcast RSS feeds. Every day Kosh searches unexplored niches to add 100–500 brand-new channels and alerts you if discovery ever slows down.
         </p>
       </div>
     </section>
 
+    ${
+      ds?.needs_attention
+        ? `<div class="alert-banner">
+            <strong>Low-Yield Discovery Alert</strong>
+            <p>${escapeHtml(ds.alert_message)}</p>
+          </div>`
+        : ds
+          ? `<div class="pipeline-callout">
+              <div>
+                <strong>Last Daily Channel Expansion: +${ds.added_today} brand-new unique channels</strong>
+                <p>+${ds.added_india} India · +${ds.added_global} Global · ${ds.queries_tried} fresh queries explored on ${formatDateTimeShort(ds.last_run_at)} (0 duplicates).</p>
+              </div>
+              <span class="badge badge-india">Healthy Growth</span>
+            </div>`
+          : ""
+    }
+
     <section class="metric-strip">
       <div class="metric-cell">
         <span class="metric-value">${(rs.total || 0).toLocaleString()}</span>
-        <span class="metric-label">Total indexed channels</span>
+        <span class="metric-label">Total unique channels</span>
       </div>
       <div class="metric-cell">
         <span class="metric-value">${(rs.india || 0).toLocaleString()}</span>
@@ -1005,17 +1485,12 @@ function renderRadarView() {
         class="transcript-filter-input"
         type="search"
         value="${escapeHtml(state.radarQuery)}"
-        placeholder="Search ${rs.total.toLocaleString()} channels by name, host, or niche (e.g., semiconductor, UPSC, Davos, Vedanta)…"
+        placeholder="Search ${(rs.total || 0).toLocaleString()} channels by name, host, or niche…"
       />
       <select id="radar-category-select" class="sort-select" aria-label="Filter channel category">
         <option value="all" ${state.radarCategory === "all" ? "selected" : ""}>All Categories</option>
         ${state.categories
-          .map(
-            (c) =>
-              `<option value="${escapeHtml(c.slug)}" ${
-                state.radarCategory === c.slug ? "selected" : ""
-              }>${escapeHtml(c.name)}</option>`
-          )
+          .map((c) => `<option value="${escapeHtml(c.slug)}" ${state.radarCategory === c.slug ? "selected" : ""}>${escapeHtml(c.name)}</option>`)
           .join("")}
       </select>
     </div>
@@ -1027,24 +1502,12 @@ function renderRadarView() {
           ["global", `Global (${(rs.global || 0).toLocaleString()})`],
           ["all", "All Regions"],
         ]
-          .map(
-            ([val, label]) =>
-              `<button class="pill-btn ${state.radarRegion === val ? "active" : ""}" data-radar-region="${val}">${label}</button>`
-          )
+          .map(([val, label]) => `<button class="pill-btn ${state.radarRegion === val ? "active" : ""}" data-radar-region="${val}">${label}</button>`)
           .join("")}
-        ${[
-          ["all", "All Platforms"],
-          ["youtube", "YouTube"],
-          ["podcast_rss", "Podcast RSS"],
-        ]
-          .map(
-            ([val, label]) =>
-              `<button class="pill-btn ${state.radarPlatform === val ? "active" : ""}" data-radar-platform="${val}">${label}</button>`
-          )
+        ${[["all", "All Platforms"], ["youtube", "YouTube"], ["podcast_rss", "Podcast RSS"]]
+          .map(([val, label]) => `<button class="pill-btn ${state.radarPlatform === val ? "active" : ""}" data-radar-platform="${val}">${label}</button>`)
           .join("")}
-        <button class="pill-btn ${state.radarTier === "tier1_core" ? "active" : ""}" data-radar-tier="tier1_core">
-          Tier-1 Core Only
-        </button>
+        <button class="pill-btn ${state.radarTier === "tier1_core" ? "active" : ""}" data-radar-tier="tier1_core">Tier-1 Core</button>
       </div>
       <span class="mono-meta">Showing ${startNum}–${endNum} of ${state.radarTotal.toLocaleString()}</span>
     </div>
@@ -1058,32 +1521,18 @@ function renderRadarView() {
             <article class="source-card">
               <div>
                 <div class="entry-meta-left">
-                  <span class="badge ${ch.region === "india" ? "badge-india" : "badge-global"}">${
-                    ch.region === "india" ? "India" : "Global"
-                  }</span>
+                  <span class="badge ${ch.region === "india" ? "badge-india" : "badge-global"}">${ch.region === "india" ? "India" : "Global"}</span>
                   <span class="badge badge-neutral">${ch.platform === "youtube" ? "YouTube" : "Podcast RSS"}</span>
                   <span class="badge badge-neutral">${escapeHtml(categoryNameBySlug(ch.category_slug))}</span>
                 </div>
                 <h3 class="source-title">${escapeHtml(ch.name)}</h3>
-                <p class="source-desc">${escapeHtml(
-                  [ch.creator, ch.sub_niche ? `Niche: ${ch.sub_niche}` : ""].filter(Boolean).join(" · ")
-                )}</p>
+                <p class="source-desc">${escapeHtml([ch.creator, ch.sub_niche ? `Niche: ${ch.sub_niche}` : ""].filter(Boolean).join(" · "))}</p>
               </div>
               <div class="source-footer">
-                <span class="mono-meta">
-                  Signal ${ch.signal_score}/99${ch.episode_count ? ` · ${ch.episode_count} eps` : ""}
-                </span>
+                <span class="mono-meta">Signal ${ch.signal_score}/99${ch.episode_count ? ` · ${ch.episode_count} eps` : ""}</span>
                 <div class="entry-actions">
-                  ${
-                    ch.url
-                      ? `<a class="action-chip" href="${escapeHtml(ch.url)}" target="_blank" rel="noopener noreferrer">Open ↗</a>`
-                      : ""
-                  }
-                  ${
-                    ch.feed_url
-                      ? `<a class="action-chip" href="${escapeHtml(ch.feed_url)}" target="_blank" rel="noopener noreferrer">RSS</a>`
-                      : ""
-                  }
+                  ${ch.url ? `<a class="action-chip" href="${escapeHtml(ch.url)}" target="_blank" rel="noopener noreferrer">Open ↗</a>` : ""}
+                  ${ch.feed_url ? `<a class="action-chip" href="${escapeHtml(ch.feed_url)}" target="_blank" rel="noopener noreferrer">RSS</a>` : ""}
                 </div>
               </div>
             </article>
@@ -1117,31 +1566,15 @@ function renderRadarView() {
       });
     }, 220);
   });
-  document.getElementById("radar-category-select")?.addEventListener("change", (ev) => {
-    state.radarCategory = ev.target.value;
-    state.radarPage = 0;
-    loadCurrentView();
-  });
-  document.querySelectorAll("[data-radar-region]").forEach((btn) => {
-    btn.addEventListener("click", () => { state.radarRegion = btn.dataset.radarRegion; state.radarPage = 0; loadCurrentView(); });
-  });
-  document.querySelectorAll("[data-radar-platform]").forEach((btn) => {
-    btn.addEventListener("click", () => { state.radarPlatform = btn.dataset.radarPlatform; state.radarPage = 0; loadCurrentView(); });
-  });
-  document.querySelector("[data-radar-tier]")?.addEventListener("click", () => {
-    state.radarTier = state.radarTier === "tier1_core" ? "all" : "tier1_core";
-    state.radarPage = 0;
-    loadCurrentView();
-  });
-  document.getElementById("radar-prev-btn")?.addEventListener("click", () => {
-    if (state.radarPage > 0) { state.radarPage -= 1; window.scrollTo(0, 0); loadCurrentView(); }
-  });
-  document.getElementById("radar-next-btn")?.addEventListener("click", () => {
-    if (state.radarPage + 1 < totalPages) { state.radarPage += 1; window.scrollTo(0, 0); loadCurrentView(); }
-  });
+  document.getElementById("radar-category-select")?.addEventListener("change", (ev) => { state.radarCategory = ev.target.value; state.radarPage = 0; loadCurrentView(); });
+  document.querySelectorAll("[data-radar-region]").forEach((btn) => btn.addEventListener("click", () => { state.radarRegion = btn.dataset.radarRegion; state.radarPage = 0; loadCurrentView(); }));
+  document.querySelectorAll("[data-radar-platform]").forEach((btn) => btn.addEventListener("click", () => { state.radarPlatform = btn.dataset.radarPlatform; state.radarPage = 0; loadCurrentView(); }));
+  document.querySelector("[data-radar-tier]")?.addEventListener("click", () => { state.radarTier = state.radarTier === "tier1_core" ? "all" : "tier1_core"; state.radarPage = 0; loadCurrentView(); });
+  document.getElementById("radar-prev-btn")?.addEventListener("click", () => { if (state.radarPage > 0) { state.radarPage -= 1; window.scrollTo(0, 0); loadCurrentView(); } });
+  document.getElementById("radar-next-btn")?.addEventListener("click", () => { if (state.radarPage + 1 < totalPages) { state.radarPage += 1; window.scrollTo(0, 0); loadCurrentView(); } });
 }
 
-// ---------- View 5: Deep-Dive Reader ----------
+// ---------- View 6: Deep-Dive Reader (Copy, Export, Font Size & Multi-Turn Talk Chat) ----------
 
 function renderReaderView() {
   const main = document.getElementById("main-content");
@@ -1169,9 +1602,7 @@ function renderReaderView() {
         e.key_takeaways?.length
           ? `<section class="reader-section">
               <h2>Key Takeaways</h2>
-              <ul class="insight-list">
-                ${e.key_takeaways.map((t) => `<li>${escapeHtml(t)}</li>`).join("")}
-              </ul>
+              <ul class="insight-list">${e.key_takeaways.map((t) => `<li>${escapeHtml(t)}</li>`).join("")}</ul>
             </section>`
           : ""
       }
@@ -1179,9 +1610,7 @@ function renderReaderView() {
         e.mental_models?.length
           ? `<section class="reader-section">
               <h2>Mental Models &amp; Boring Fundamentals</h2>
-              <div class="model-list">
-                ${e.mental_models.map((m) => `<div class="model-card">${escapeHtml(m)}</div>`).join("")}
-              </div>
+              <div class="model-list">${e.mental_models.map((m) => `<div class="model-card">${escapeHtml(m)}</div>`).join("")}</div>
             </section>`
           : ""
       }
@@ -1189,9 +1618,7 @@ function renderReaderView() {
         e.contrarian_takes?.length
           ? `<section class="reader-section">
               <h2>Contrarian &amp; Counter-Consensus Takes</h2>
-              <ul class="insight-list">
-                ${e.contrarian_takes.map((c) => `<li>${escapeHtml(c)}</li>`).join("")}
-              </ul>
+              <ul class="insight-list">${e.contrarian_takes.map((c) => `<li>${escapeHtml(c)}</li>`).join("")}</ul>
             </section>`
           : ""
       }
@@ -1217,8 +1644,7 @@ function renderReaderView() {
                       <div class="chapter-title">${escapeHtml(ch.title)}</div>
                       <div class="chapter-summary">${escapeHtml(ch.summary)}</div>
                     </div>
-                  </div>
-                `
+                  </div>`
                   )
                   .join("")}
               </div>
@@ -1236,14 +1662,14 @@ function renderReaderView() {
                   <blockquote>“${escapeHtml(q.quote)}”</blockquote>
                   <figcaption class="quote-attribution">
                     <span>— ${escapeHtml(q.speaker || e.speaker || "Speaker")} ${
-                      q.timestamp_sec !== null && q.timestamp_sec !== undefined
-                        ? `· ${formatTimestamp(q.timestamp_sec)}`
-                        : ""
+                      q.timestamp_sec !== null && q.timestamp_sec !== undefined ? `· ${formatTimestamp(q.timestamp_sec)}` : ""
                     }</span>
-                    <button class="action-chip" data-save-quote-idx="${idx}">Save to Notes</button>
+                    <div class="entry-actions">
+                      <button class="action-chip" data-copy-quote-idx="${idx}">Copy</button>
+                      <button class="action-chip" data-save-quote-idx="${idx}">Save to Notes</button>
+                    </div>
                   </figcaption>
-                </figure>
-              `
+                </figure>`
                 )
                 .join("")}
             </section>`
@@ -1254,13 +1680,8 @@ function renderReaderView() {
     const filterTerm = state.transcriptFilter.trim().toLowerCase();
     const segments = e.transcript_segments?.length
       ? e.transcript_segments
-      : (e.transcript_text || "")
-          .split(/\n{2,}/)
-          .filter(Boolean)
-          .map((text, idx) => ({ start: idx * 60, duration: 60, text }));
-    const visibleSegments = filterTerm
-      ? segments.filter((seg) => seg.text.toLowerCase().includes(filterTerm))
-      : segments;
+      : (e.transcript_text || "").split(/\n{2,}/).filter(Boolean).map((text, idx) => ({ start: idx * 60, text }));
+    const visibleSegments = filterTerm ? segments.filter((seg) => seg.text.toLowerCase().includes(filterTerm)) : segments;
     const highlightMatch = (text) => {
       const safe = escapeHtml(text);
       if (!filterTerm) return safe;
@@ -1270,13 +1691,8 @@ function renderReaderView() {
 
     tabBody = `
       <div class="transcript-toolbar">
-        <input
-          id="transcript-filter-input"
-          class="transcript-filter-input"
-          type="search"
-          value="${escapeHtml(state.transcriptFilter)}"
-          placeholder="Filter inside this transcript…"
-        />
+        <input id="transcript-filter-input" class="transcript-filter-input" type="search" value="${escapeHtml(state.transcriptFilter)}" placeholder="Filter inside this transcript…" />
+        <button id="copy-transcript-btn" class="btn btn-secondary btn-sm" type="button">Copy Transcript</button>
         <span class="mono-meta">${pluralize(visibleSegments.length, "segment", "segments")}</span>
       </div>
       ${
@@ -1289,65 +1705,70 @@ function renderReaderView() {
                   <span class="timestamp-pill">${formatTimestamp(seg.start)}</span>
                   <p class="transcript-seg-text">${highlightMatch(seg.text)}</p>
                   <button class="action-chip" data-save-seg-idx="${idx}">+ Note</button>
-                </div>
-              `
+                </div>`
                 )
                 .join("")}
             </div>`
-          : `<div class="empty-state"><h3>No transcript segments available</h3><p>Full captions appear here automatically whenever YouTube transcripts are present.</p></div>`
+          : `<div class="empty-state"><h3>No transcript segments available</h3><p>Captions appear here automatically whenever YouTube transcripts are present.</p></div>`
       }
     `;
   } else if (state.readerTab === "ask") {
-    if (state.mode !== "server") {
-      tabBody = `
-        <div class="empty-state">
-          <h3>Live Free-Model Q&amp;A Runs on Your Backend</h3>
-          <p>On GitHub Pages (static mode), your API keys stay completely private and are never exposed in public HTML. Run <code>./run.sh</code> locally to chat with any talk using NVIDIA Nemotron 3 Ultra 550B, OpenRouter, Groq, or Ollama.</p>
-        </div>
-      `;
-    } else {
-      const configuredProviders = (state.aiStatus?.providers || []).filter((p) => p.configured);
-      tabBody = `
-        <form id="ask-entry-form" class="note-composer">
-          <label class="field">
-            <span>Ask a question about this talk (NVIDIA 550B / OpenRouter / Groq / Ollama)</span>
-            <textarea id="ask-entry-input" rows="3" placeholder="e.g., What boring fundamentals matter most here? How does this connect to India?"></textarea>
-          </label>
-          <div class="form-grid-2">
-            <label class="field">
-              <span>Flagship Open-Model Provider</span>
-              <select id="ask-provider-select">
-                <option value="">Auto Fallback (Nemotron 3 Ultra 550B → Super 120B → Groq)</option>
-                ${configuredProviders
-                  .map(
-                    (p) =>
-                      `<option value="${escapeHtml(p.name)}" ${
-                        state.selectedProvider === p.name ? "selected" : ""
-                      }>${escapeHtml(p.label)} (${escapeHtml(p.model)})</option>`
-                  )
+    const chatMsgs = state.entryChats[e.id] || [];
+    const quickPrompts = [
+      "Explain the boring fundamentals in this talk simply.",
+      "What are the 3 most practical takeaways for India?",
+      "Challenge the speaker's strongest assumption.",
+      "Give me a crisp 5-bullet summary I can share with a friend.",
+    ];
+    tabBody = `
+      <div class="chat-panel">
+        ${renderBrowserKeyBar()}
+
+        ${
+          !chatMsgs.length
+            ? `<div class="chat-prompt-chips">
+                ${quickPrompts
+                  .map((p) => `<button class="action-chip" data-echat-prompt="${escapeHtml(p)}">${escapeHtml(p)}</button>`)
                   .join("")}
-              </select>
-            </label>
-            <div style="display:flex;align-items:flex-end;justify-content:flex-end;gap:8px;">
-              <button id="ai-summarize-btn" type="button" class="btn btn-secondary btn-sm">Re-Summarize</button>
-              <button id="ask-entry-submit" type="submit" class="btn btn-primary btn-sm" ${
-                state.aiLoading ? "disabled" : ""
-              }>${state.aiLoading ? "Thinking…" : "Ask Talk"}</button>
+              </div>`
+            : ""
+        }
+
+        <div class="chat-messages">
+          ${chatMsgs
+            .map(
+              (m, i) => `
+            <div class="chat-bubble ${m.role === "user" ? "chat-bubble-user" : "chat-bubble-assistant"}">
+              <div class="chat-bubble-meta"><span>${m.role === "user" ? "You" : escapeHtml(m.meta || "Kosh AI")}</span></div>
+              <div class="prose-body">${m.role === "user" ? `<p>${escapeHtml(m.content)}</p>` : renderMarkdown(m.content)}</div>
+              ${
+                m.role === "assistant"
+                  ? `<div class="chat-bubble-actions">
+                      <button class="action-chip" data-copy-echat="${i}">Copy Reply</button>
+                      <button class="action-chip" data-save-echat-note="${i}">Save Reply to Notes</button>
+                    </div>`
+                  : ""
+              }
+            </div>`
+            )
+            .join("")}
+        </div>
+
+        <form id="ask-entry-form" class="chat-composer">
+          <textarea id="ask-entry-input" rows="3" placeholder="Chat about this talk — ask follow-ups, debate an idea, or request a custom breakdown…"></textarea>
+          <div class="chat-composer-footer">
+            <div class="utility-group">
+              <button id="copy-entry-context-btn" type="button" class="btn btn-ghost btn-sm">Copy Context Prompt</button>
+              ${state.mode === "server" ? `<button id="ai-summarize-btn" type="button" class="btn btn-secondary btn-sm">Re-Summarize</button>` : ""}
+              ${chatMsgs.length ? `<button id="clear-echat-btn" type="button" class="btn btn-ghost btn-sm">Clear Chat</button>` : ""}
             </div>
+            <button id="ask-entry-submit" type="submit" class="btn btn-primary btn-sm" ${state.aiLoading ? "disabled" : ""}>
+              ${state.aiLoading ? "Thinking…" : "Send →"}
+            </button>
           </div>
         </form>
-        ${
-          state.aiAnswer
-            ? `<article class="note-card">
-                <div class="mono-meta" style="margin-bottom:8px;">
-                  Answered by <strong>${escapeHtml(state.aiAnswer.provider_label || state.aiAnswer.provider)}</strong> (${escapeHtml(state.aiAnswer.model)})
-                </div>
-                <div class="prose-body">${renderMarkdown(state.aiAnswer.answer)}</div>
-              </article>`
-            : `<div class="empty-state"><h3>Ask anything inside this talk</h3><p>Powered by your free flagship open-model chain with automatic fallback.</p></div>`
-        }
-      `;
-    }
+      </div>
+    `;
   } else if (state.readerTab === "notes") {
     const notes = e.notes || [];
     tabBody = `
@@ -1391,18 +1812,17 @@ function renderReaderView() {
                   </div>
                   <button class="btn btn-danger-ghost btn-sm" data-delete-note="${n.id}">Delete</button>
                 </div>
-              </article>
-            `
+              </article>`
                 )
                 .join("")
-            : `<div class="empty-state"><h3>No notes yet</h3><p>Capture quotes from the Brief or Transcript tabs.</p></div>`
+            : `<div class="empty-state"><h3>No notes yet</h3><p>Save standout quotes from the Brief, Transcript, or Chat tabs.</p></div>`
         }
       </div>
     `;
   }
 
   main.innerHTML = `
-    <div class="reader-shell">
+    <div class="reader-shell" data-font="${escapeHtml(state.readerFont)}">
       <div class="reader-nav-row">
         <button id="reader-back-btn" class="btn btn-ghost btn-sm" type="button">← Back</button>
         <div class="entry-actions">
@@ -1412,13 +1832,7 @@ function renderReaderView() {
           <button id="reader-read-btn" class="action-chip ${e.is_read ? "active" : ""}" type="button">
             ${e.is_read ? "Read ✓" : "Mark Read"}
           </button>
-          ${
-            e.url
-              ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(
-                  e.url
-                )}" target="_blank" rel="noopener noreferrer">Original Source ↗</a>`
-              : ""
-          }
+          ${e.url ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(e.url)}" target="_blank" rel="noopener noreferrer">Original ↗</a>` : ""}
         </div>
       </div>
 
@@ -1436,16 +1850,29 @@ function renderReaderView() {
           <span class="mono-meta">· ${formatDuration(e.duration_seconds)} talk → ${e.read_time_minutes} min read</span>
         </div>
         <div class="tag-row">
-          ${(e.tags || [])
-            .map((t) => `<button class="tag-chip" data-filter-tag="${escapeHtml(t)}">#${escapeHtml(t)}</button>`)
-            .join("")}
+          ${(e.tags || []).map((t) => `<button class="tag-chip" data-filter-tag="${escapeHtml(t)}">#${escapeHtml(t)}</button>`).join("")}
         </div>
       </header>
+
+      <!-- Essential Copy / Export / Font Utility Bar -->
+      <div class="reader-utility-bar">
+        <div class="utility-group">
+          <button id="copy-full-summary-btn" class="btn btn-secondary btn-sm" type="button">Copy Summary</button>
+          <button id="copy-tldr-btn" class="action-chip" type="button">Copy TL;DR</button>
+          <button id="download-md-btn" class="action-chip" type="button">Download .md</button>
+          <button id="copy-link-btn" class="action-chip" type="button">Copy Link</button>
+        </div>
+        <div class="utility-group">
+          <span class="mono-meta">Text:</span>
+          <button id="font-dec-btn" class="action-chip" type="button" aria-label="Decrease reading font size">A−</button>
+          <button id="font-inc-btn" class="action-chip" type="button" aria-label="Increase reading font size">A+</button>
+        </div>
+      </div>
 
       <div class="reader-tabs" role="tablist">
         <button class="reader-tab ${state.readerTab === "brief" ? "active" : ""}" data-reader-tab="brief">Brief &amp; Insights</button>
         <button class="reader-tab ${state.readerTab === "transcript" ? "active" : ""}" data-reader-tab="transcript">Transcript</button>
-        <button class="reader-tab ${state.readerTab === "ask" ? "active" : ""}" data-reader-tab="ask">Ask AI</button>
+        <button class="reader-tab ${state.readerTab === "ask" ? "active" : ""}" data-reader-tab="ask">Chat About This Talk</button>
         <button class="reader-tab ${state.readerTab === "notes" ? "active" : ""}" data-reader-tab="notes">My Notes (${(e.notes || []).length})</button>
       </div>
 
@@ -1453,12 +1880,35 @@ function renderReaderView() {
     </div>
   `;
 
+  // Essential Reader Utility Buttons
   document.getElementById("reader-back-btn")?.addEventListener("click", () => navigate(state.previousView || "feed"));
   document.getElementById("reader-bookmark-btn")?.addEventListener("click", () => toggleEntryField(e.id, "is_bookmarked", !e.is_bookmarked));
   document.getElementById("reader-read-btn")?.addEventListener("click", () => toggleEntryField(e.id, "is_read", !e.is_read));
+  document.getElementById("copy-full-summary-btn")?.addEventListener("click", () => copyText(buildSummaryMarkdown(e), "Full Markdown summary copied!"));
+  document.getElementById("copy-tldr-btn")?.addEventListener("click", () => {
+    const share = `${e.title}\n\n${e.tldr || ""}${e.url ? `\n\nSource: ${e.url}` : ""}`;
+    copyText(share, "TL;DR copied!");
+  });
+  document.getElementById("download-md-btn")?.addEventListener("click", () => {
+    const slug = (e.slug || `kosh-entry-${e.id}`).slice(0, 60);
+    downloadMarkdown(`${slug}.md`, buildSummaryMarkdown(e, { includeNotes: true }));
+  });
+  document.getElementById("copy-link-btn")?.addEventListener("click", () => {
+    const link = `${window.location.origin}${window.location.pathname}#entry/${e.id}`;
+    copyText(link, "Direct link copied!");
+  });
+  document.getElementById("font-dec-btn")?.addEventListener("click", () => adjustReaderFont(-1));
+  document.getElementById("font-inc-btn")?.addEventListener("click", () => adjustReaderFont(1));
 
   document.querySelectorAll("[data-reader-tab]").forEach((btn) => {
     btn.addEventListener("click", () => { state.readerTab = btn.dataset.readerTab; renderReaderView(); });
+  });
+
+  document.querySelectorAll("[data-copy-quote-idx]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const q = e.notable_quotes[Number(btn.dataset.copyQuoteIdx)];
+      if (q) copyText(`“${q.quote}” — ${q.speaker || e.speaker || ""}`, "Quote copied!");
+    });
   });
 
   document.querySelectorAll("[data-save-quote-idx]").forEach((btn) => {
@@ -1485,6 +1935,13 @@ function renderReaderView() {
       if (refocused) { refocused.focus(); refocused.setSelectionRange(refocused.value.length, refocused.value.length); }
     });
   }
+  document.getElementById("copy-transcript-btn")?.addEventListener("click", () => {
+    const text = e.transcript_segments?.length
+      ? e.transcript_segments.map((s) => `[${formatTimestamp(s.start)}] ${s.text}`).join("\n\n")
+      : e.transcript_text || "";
+    if (!text.trim()) { showToast("No transcript text available."); return; }
+    copyText(text, "Transcript copied!");
+  });
 
   document.querySelectorAll("[data-save-seg-idx]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1503,47 +1960,67 @@ function renderReaderView() {
     });
   });
 
-  document.getElementById("ask-provider-select")?.addEventListener("change", (ev) => {
-    state.selectedProvider = ev.target.value;
-  });
-
-  document.getElementById("ask-entry-form")?.addEventListener("submit", async (ev) => {
-    ev.preventDefault();
-    const question = document.getElementById("ask-entry-input").value.trim();
-    if (!question) { showToast("Write a question first."); return; }
-    state.aiLoading = true;
-    renderReaderView();
-    try {
-      state.aiAnswer = await fetchJson(`/api/entries/${e.id}/ask`, {
-        method: "POST",
-        body: JSON.stringify({ question, provider: state.selectedProvider || null }),
+  // Multi-Turn Talk Chat Handlers
+  if (state.readerTab === "ask") {
+    wireBrowserKeyBar(renderReaderView);
+    document.querySelectorAll("[data-echat-prompt]").forEach((btn) => {
+      btn.addEventListener("click", () => sendEntryChatMessage(e, btn.dataset.echatPrompt));
+    });
+    document.querySelectorAll("[data-copy-echat]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const msg = (state.entryChats[e.id] || [])[Number(btn.dataset.copyEchat)];
+        if (msg) copyText(msg.content, "Copied AI reply!");
       });
-    } catch (err) {
-      showToast(err.message);
-    } finally {
-      state.aiLoading = false;
-      renderReaderView();
-    }
-  });
-
-  document.getElementById("ai-summarize-btn")?.addEventListener("click", async () => {
-    state.aiLoading = true;
-    renderReaderView();
-    try {
-      const res = await fetchJson(`/api/entries/${e.id}/summarize`, {
-        method: "POST",
-        body: JSON.stringify({ provider: state.selectedProvider || null }),
+    });
+    document.querySelectorAll("[data-save-echat-note]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const msg = (state.entryChats[e.id] || [])[Number(btn.dataset.saveEchatNote)];
+        if (msg) {
+          await createNoteAction({
+            entry_id: e.id,
+            entry_title: e.title,
+            highlight_text: "",
+            note_text: msg.content,
+            tags: ["ai-insight"],
+          });
+        }
       });
-      state.currentEntry = res.entry;
-      state.readerTab = "brief";
-      showToast(`Summarized with ${res.provider} (${res.model}).`);
-    } catch (err) {
-      showToast(err.message);
-    } finally {
-      state.aiLoading = false;
+    });
+    document.getElementById("clear-echat-btn")?.addEventListener("click", () => {
+      state.entryChats[e.id] = [];
       renderReaderView();
-    }
-  });
+    });
+    document.getElementById("copy-entry-context-btn")?.addEventListener("click", () => {
+      const q = document.getElementById("ask-entry-input").value.trim() || "Let's discuss the deepest insights and blind spots of this talk.";
+      copyText(`${buildEntryContextText(e)}\n\nQuestion: ${q}`, "Copied talk context prompt!");
+    });
+    document.getElementById("ask-entry-form")?.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const input = document.getElementById("ask-entry-input");
+      const q = input.value.trim();
+      if (!q) return;
+      input.value = "";
+      sendEntryChatMessage(e, q);
+    });
+    document.getElementById("ai-summarize-btn")?.addEventListener("click", async () => {
+      state.aiLoading = true;
+      renderReaderView();
+      try {
+        const res = await fetchJson(`/api/entries/${e.id}/summarize`, {
+          method: "POST",
+          body: JSON.stringify({ provider: state.selectedProvider || null }),
+        });
+        state.currentEntry = res.entry;
+        state.readerTab = "brief";
+        showToast(`Summarized with ${res.provider} (${res.model}).`);
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        state.aiLoading = false;
+        renderReaderView();
+      }
+    });
+  }
 
   document.getElementById("entry-note-form")?.addEventListener("submit", async (ev) => {
     ev.preventDefault();
@@ -1567,17 +2044,73 @@ function renderReaderView() {
   });
 }
 
-// ---------- View 6: Sources & Watches ----------
+function adjustReaderFont(delta) {
+  const idx = FONT_SIZES.indexOf(state.readerFont);
+  const next = FONT_SIZES[Math.max(0, Math.min(FONT_SIZES.length - 1, (idx === -1 ? 1 : idx) + delta))];
+  state.readerFont = next;
+  localStorage.setItem("kosh_reader_font", next);
+  renderReaderView();
+}
+
+async function sendEntryChatMessage(entry, question) {
+  if (!state.entryChats[entry.id]) state.entryChats[entry.id] = [];
+  state.entryChats[entry.id].push({ role: "user", content: question });
+  state.aiLoading = true;
+  renderReaderView();
+
+  try {
+    if (state.mode === "server") {
+      const res = await fetchJson(`/api/entries/${entry.id}/ask`, {
+        method: "POST",
+        body: JSON.stringify({ question, provider: state.selectedProvider || null }),
+      });
+      state.entryChats[entry.id].push({
+        role: "assistant",
+        content: res.answer,
+        meta: `${res.provider_label || res.provider} · ${res.model}`,
+      });
+    } else {
+      const history = state.entryChats[entry.id].slice(-6).map((m) => ({ role: m.role, content: m.content }));
+      const messages = [
+        {
+          role: "system",
+          content:
+            "You are Kosh's reading partner. Discuss this specific talk clearly and insightfully in markdown, " +
+            "grounded in its summary and transcript. Highlight practical mental models and India/Global relevance.\n\n" +
+            buildEntryContextText(entry),
+        },
+        ...history,
+      ];
+      const res = await callBrowserLLM(messages);
+      state.entryChats[entry.id].push({
+        role: "assistant",
+        content: res.answer,
+        meta: res.provider_label,
+      });
+    }
+  } catch (err) {
+    state.entryChats[entry.id].push({
+      role: "assistant",
+      content: `**Could not reach AI provider:** ${err.message}\n\nTip: Paste your free OpenRouter or Groq key above (stored only in your browser) or click **Copy Context Prompt**.`,
+      meta: "Info",
+    });
+  } finally {
+    state.aiLoading = false;
+    renderReaderView();
+  }
+}
+
+// ---------- View 7: Sources & Watches ----------
 
 function renderSourcesView() {
   const main = document.getElementById("main-content");
   main.innerHTML = `
     <section class="view-header">
       <div>
-        <div class="view-eyebrow">Curated Feeds &amp; Daily Keyword Watches</div>
+        <div class="view-eyebrow">Priority Feeds &amp; Daily Keyword Watches</div>
         <h1 class="view-title">Sources &amp; Keyword Watches</h1>
         <p class="view-subtitle">
-          Priority channels, Indian &amp; global podcasts, Davos/Raisina event feeds, and automated daily keyword rules.
+          Priority channels, Indian &amp; global podcasts, Davos/Raisina event feeds, and automated keyword rules.
         </p>
       </div>
       <div class="view-header-actions">
@@ -1587,10 +2120,10 @@ function renderSourcesView() {
 
     <div class="pipeline-callout">
       <div>
-        <strong>Automated Daily Curation via GitHub Actions + NVIDIA Nemotron 3 Ultra 550B</strong>
-        <p>Every morning, the engine scans priority feeds from this list and your 10K Channel Radar, filters for genuinely intriguing talks, pulls real transcripts, summarizes them, and publishes fresh briefs + pattern reports directly to GitHub Pages.</p>
+        <strong>Automated 2-Hour Feed Sync + Daily New Channel Discovery</strong>
+        <p>Every 2 hours, GitHub Actions scans rotating priority feeds, filters for genuinely intriguing talks with NVIDIA Nemotron 3 Ultra 550B, pulls transcripts, updates patterns, and publishes live. Once daily, it discovers +100 to +500 brand-new non-repeating channels.</p>
       </div>
-      <span class="badge badge-india">Daily Auto-Sync</span>
+      <span class="badge badge-india">Every 2 Hours</span>
     </div>
 
     <div class="filter-bar">
@@ -1602,10 +2135,7 @@ function renderSourcesView() {
           ["event_feed", "Event Feeds"],
           ["keyword_watch", "Keyword Watches"],
         ]
-          .map(
-            ([val, label]) =>
-              `<button class="pill-btn ${state.sourceTypeFilter === val ? "active" : ""}" data-source-filter="${val}">${label}</button>`
-          )
+          .map(([val, label]) => `<button class="pill-btn ${state.sourceTypeFilter === val ? "active" : ""}" data-source-filter="${val}">${label}</button>`)
           .join("")}
       </div>
     </div>
@@ -1619,9 +2149,7 @@ function renderSourcesView() {
             <article class="source-card ${src.is_active ? "" : "is-paused"}">
               <div>
                 <div class="entry-meta-left">
-                  <span class="badge ${src.region === "india" ? "badge-india" : "badge-global"}">${
-                    src.region === "india" ? "India" : "Global"
-                  }</span>
+                  <span class="badge ${src.region === "india" ? "badge-india" : "badge-global"}">${src.region === "india" ? "India" : "Global"}</span>
                   <span class="badge badge-neutral">${escapeHtml(sourceTypeLabel(src.source_type))}</span>
                   ${src.category_name ? `<span class="badge badge-neutral">${escapeHtml(src.category_name)}</span>` : ""}
                 </div>
@@ -1629,9 +2157,7 @@ function renderSourcesView() {
                 <p class="source-desc">${escapeHtml(src.description || "No description provided.")}</p>
                 ${
                   (src.keywords || []).length
-                    ? `<div class="tag-row" style="margin-top:10px;">
-                        ${src.keywords.map((k) => `<span class="tag-chip">${escapeHtml(k)}</span>`).join("")}
-                      </div>`
+                    ? `<div class="tag-row" style="margin-top:10px;">${src.keywords.map((k) => `<span class="tag-chip">${escapeHtml(k)}</span>`).join("")}</div>`
                     : ""
                 }
               </div>
@@ -1641,8 +2167,7 @@ function renderSourcesView() {
                   ${src.url ? `<a class="action-chip" href="${escapeHtml(src.url)}" target="_blank" rel="noopener noreferrer">Open ↗</a>` : ""}
                 </div>
               </div>
-            </article>
-          `
+            </article>`
               )
               .join("")
           : `<div class="empty-state"><h3>No sources in this view</h3><p>Add a channel, podcast RSS, or keyword watch.</p></div>`
@@ -1656,7 +2181,7 @@ function renderSourcesView() {
   });
 }
 
-// ---------- View 7: My Library ----------
+// ---------- View 8: My Library ----------
 
 function renderLibraryView() {
   const main = document.getElementById("main-content");
@@ -1672,6 +2197,7 @@ function renderLibraryView() {
       : `
         <div class="transcript-toolbar">
           <input id="library-notes-search" class="transcript-filter-input" type="search" value="${escapeHtml(state.notesQuery)}" placeholder="Filter your saved quotes and notes…" />
+          <button id="copy-all-notes-btn" class="btn btn-secondary btn-sm" type="button">Copy All Notes</button>
           <span class="mono-meta">${pluralize(state.notes.length, "note", "notes")}</span>
         </div>
         <div class="note-list">
@@ -1693,11 +2219,10 @@ function renderLibraryView() {
                       <button class="btn btn-danger-ghost btn-sm" data-delete-lib-note="${n.id}">Delete</button>
                     </div>
                   </div>
-                </article>
-              `
+                </article>`
                   )
                   .join("")
-              : `<div class="empty-state"><h3>No highlights or notes yet</h3><p>Save standout quotes while reading any talk.</p></div>`
+              : `<div class="empty-state"><h3>No highlights or notes yet</h3><p>Save standout quotes while reading or chatting.</p></div>`
           }
         </div>
       `;
@@ -1727,22 +2252,25 @@ function renderLibraryView() {
     clearTimeout(debounce);
     debounce = setTimeout(() => loadCurrentView(), 200);
   });
+  document.getElementById("copy-all-notes-btn")?.addEventListener("click", () => {
+    const md = state.notes
+      .map((n) => `### ${n.entry_title || "Note"}\n${n.highlight_text ? `> “${n.highlight_text}”\n` : ""}${n.note_text || ""}\n`)
+      .join("\n");
+    copyText(md || "No notes yet.", "Copied all notes!");
+  });
   document.querySelectorAll("[data-delete-lib-note]").forEach((btn) => {
     btn.addEventListener("click", () => deleteNoteAction(Number(btn.dataset.deleteLibNote)));
   });
 }
 
-// ---------- Mutations (Dual-Mode Server / Static LocalStorage) ----------
+// ---------- Mutations ----------
 
 async function toggleEntryField(entryId, field, value) {
   if (state.mode === "server") {
-    await fetchJson(`/api/entries/${entryId}`, {
-      method: "PATCH",
-      body: JSON.stringify({ [field]: value }),
-    });
+    await fetchJson(`/api/entries/${entryId}`, { method: "PATCH", body: JSON.stringify({ [field]: value }) });
   } else {
     localPrefs.flags[entryId] = { ...(localPrefs.flags[entryId] || {}), [field]: value };
-    saveLocalOverlay("kosh_entry_flags_v1", localPrefs.flags);
+    saveLocal("kosh_entry_flags_v1", localPrefs.flags);
   }
   await refreshMetadata();
   await loadCurrentView();
@@ -1755,7 +2283,7 @@ async function createNoteAction(payload) {
     await fetchJson("/api/notes", { method: "POST", body: JSON.stringify(payload) });
   } else {
     localPrefs.notes.unshift({ id: Date.now(), ...payload, created_at: new Date().toISOString() });
-    saveLocalOverlay("kosh_local_notes_v1", localPrefs.notes);
+    saveLocal("kosh_local_notes_v1", localPrefs.notes);
   }
   await refreshMetadata();
   await loadCurrentView();
@@ -1767,21 +2295,20 @@ async function deleteNoteAction(noteId) {
     await fetchJson(`/api/notes/${noteId}`, { method: "DELETE" });
   } else {
     localPrefs.notes = localPrefs.notes.filter((n) => n.id !== noteId);
-    saveLocalOverlay("kosh_local_notes_v1", localPrefs.notes);
+    saveLocal("kosh_local_notes_v1", localPrefs.notes);
   }
   await refreshMetadata();
   await loadCurrentView();
   showToast("Note deleted.");
 }
 
-// ---------- Navigation & Modal ----------
+// ---------- Navigation & Modals ----------
 
-function openEntry(entryId) {
+function openEntry(entryId, initialTab = "brief") {
   if (state.view !== "reader") state.previousView = state.view;
   state.currentEntryId = Number(entryId);
-  state.readerTab = "brief";
+  state.readerTab = initialTab;
   state.transcriptFilter = "";
-  state.aiAnswer = null;
   state.view = "reader";
   window.scrollTo({ top: 0, behavior: "smooth" });
   renderSidebarMetadata();
@@ -1797,13 +2324,8 @@ function navigate(view) {
   loadCurrentView();
 }
 
-function openModal(tab = "entry") {
-  document.getElementById("add-modal").hidden = false;
-  switchModalTab(tab);
-}
-function closeModal() {
-  document.getElementById("add-modal").hidden = true;
-}
+function openModal(tab = "entry") { document.getElementById("add-modal").hidden = false; switchModalTab(tab); }
+function closeModal() { document.getElementById("add-modal").hidden = true; }
 function switchModalTab(tab) {
   document.querySelectorAll(".modal-tab").forEach((btn) => {
     const active = btn.dataset.modalTab === tab;
@@ -1817,8 +2339,6 @@ function switchModalTab(tab) {
 async function handleCreateEntry(ev) {
   ev.preventDefault();
   const fd = new FormData(ev.target);
-  const takeaways = String(fd.get("takeaways") || "").split("\n").map((s) => s.trim()).filter(Boolean);
-  const tags = String(fd.get("tags") || "").split(",").map((s) => s.trim()).filter(Boolean);
   const payload = {
     title: String(fd.get("title") || "").trim(),
     url: String(fd.get("url") || "").trim(),
@@ -1829,9 +2349,9 @@ async function handleCreateEntry(ev) {
     category_slug: fd.get("category_slug"),
     media_type: fd.get("media_type"),
     tldr: String(fd.get("tldr") || "").trim(),
-    key_takeaways: takeaways,
+    key_takeaways: String(fd.get("takeaways") || "").split("\n").map((s) => s.trim()).filter(Boolean),
     transcript_text: String(fd.get("transcript_text") || "").trim(),
-    tags,
+    tags: String(fd.get("tags") || "").split(",").map((s) => s.trim()).filter(Boolean),
   };
 
   let createdId;
@@ -1855,7 +2375,7 @@ async function handleCreateEntry(ev) {
       chapters: [],
       transcript_segments: [],
     });
-    saveLocalOverlay("kosh_local_entries_v1", localPrefs.customEntries);
+    saveLocal("kosh_local_entries_v1", localPrefs.customEntries);
   }
   ev.target.reset();
   closeModal();
@@ -1887,7 +2407,7 @@ async function handleCreateSource(ev) {
       is_active: true,
       entry_count: 0,
     });
-    saveLocalOverlay("kosh_local_sources_v1", localPrefs.customSources);
+    saveLocal("kosh_local_sources_v1", localPrefs.customSources);
   }
   ev.target.reset();
   closeModal();
@@ -1930,11 +2450,26 @@ function bindGlobalEvents() {
 
   document.getElementById("main-content").addEventListener("click", async (ev) => {
     const openBtn = ev.target.closest("[data-open-entry]");
-    if (openBtn) { openEntry(openBtn.dataset.openEntry); return; }
+    if (openBtn) { openEntry(openBtn.dataset.openEntry, "brief"); return; }
+
+    const chatBtn = ev.target.closest("[data-open-entry-chat]");
+    if (chatBtn) { openEntry(chatBtn.dataset.openEntryChat, "ask"); return; }
+
+    const copyCardBtn = ev.target.closest("[data-copy-card-summary]");
+    if (copyCardBtn) {
+      const id = Number(copyCardBtn.dataset.copyCardSummary);
+      const pool = [...(state.digest?.entries || []), ...(state.entries || [])];
+      const found = pool.find((x) => x.id === id);
+      if (found) copyText(buildSummaryMarkdown(found), "Summary copied!");
+      return;
+    }
+
     const bmBtn = ev.target.closest("[data-toggle-bookmark]");
     if (bmBtn) { await toggleEntryField(Number(bmBtn.dataset.toggleBookmark), "is_bookmarked", !bmBtn.classList.contains("active")); return; }
+
     const readBtn = ev.target.closest("[data-toggle-read]");
     if (readBtn) { await toggleEntryField(Number(readBtn.dataset.toggleRead), "is_read", !readBtn.classList.contains("active")); return; }
+
     const tagBtn = ev.target.closest("[data-filter-tag]");
     if (tagBtn) { state.tagFilter = tagBtn.dataset.filterTag; state.category = "all"; navigate("feed"); }
   });
@@ -1966,6 +2501,7 @@ function bindGlobalEvents() {
   document.getElementById("close-sidebar-btn").addEventListener("click", closeMobileSidebar);
   document.getElementById("sidebar-backdrop").addEventListener("click", closeMobileSidebar);
   window.addEventListener("scroll", updateReadingProgress, { passive: true });
+  window.addEventListener("hashchange", () => { applyHashToState(); renderSidebarMetadata(); loadCurrentView(); });
 
   document.addEventListener("keydown", (ev) => {
     const tag = document.activeElement?.tagName;
@@ -1981,6 +2517,7 @@ function bindGlobalEvents() {
 async function bootstrap() {
   initTheme();
   bindGlobalEvents();
+  applyHashToState();
   await detectMode();
   await refreshMetadata();
   await loadCurrentView();

@@ -25,11 +25,12 @@ Once GitHub Pages is enabled for `main` → `/docs`, open Kosh from any phone or
      4. **Groq Free Tier**: `openai/gpt-oss-120b`
      5. **NVIDIA GLM 5.3**: `z-ai/glm-5.3-flash`
      6. **Mistral Free** / **Ollama Local**
-4. **Dual-Mode Editorial Reader (`frontend/` & `docs/`)**
-   - Works both as a **static zero-server GitHub Pages site** (`docs/` exported via `backend/site_exporter.py`) and as a **live FastAPI + SQLite app** (`./run.sh`).
-5. **Automated Daily Updates (`.github/workflows/daily_update.yml`)**
-   - Runs daily at 06:00 IST (or manually via *Actions → Run workflow*).
-   - Add `NVIDIA_API_KEY` (and optionally `OPENROUTER_API_KEY`, `GROQ_API_KEY`) under **Repo Settings → Secrets and variables → Actions**.
+4. **Dual-Mode Editorial Reader & Topic Chat (`frontend/` & `docs/`)**
+   - Works both as a **static zero-server GitHub Pages web app** (`docs/` exported via `backend/site_exporter.py`) and as a **live FastAPI + SQLite app** (`./run.sh`).
+   - Includes **Topic Chat** (chat across any topic in your library) + **Chat About This Talk** inside every brief, **one-click Copy Summary (Markdown) / Copy TL;DR / Copy Transcript / Download `.md` / Share Link**, and reading font-size controls (`A−` / `A+`).
+5. **Hands-Free GitHub Actions Schedules**
+   - **Every 2 hours (`.github/workflows/daily_update.yml`):** Hydrates SQLite from `docs/data/`, scans rotating priority feeds, filters genuinely intriguing talks via NVIDIA Nemotron 3 Ultra 550B, pulls transcripts, refreshes Emerging Patterns, and publishes to GitHub Pages.
+   - **Once daily (`.github/workflows/daily_channel_expand.yml`):** Searches unexplored sub-niches to add **+100 to +500 brand-new non-repeating India & Global channels** each day. If fewer than 100 new channels can be found, displays an alert banner in the web app and opens a GitHub Issue notification automatically.
 
 ## Local Quick Start
 

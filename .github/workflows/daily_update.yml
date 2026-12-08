@@ -1,25 +1,29 @@
-name: Kosh Daily Curation & GitHub Pages Publish
+name: Kosh 2-Hour Feed Update & GitHub Pages Publish
 
 on:
   schedule:
-    # Runs daily at 06:00 IST (00:30 UTC)
-    - cron: "30 0 * * *"
+    # Runs every 2 hours all day long
+    - cron: "0 */2 * * *"
   workflow_dispatch:
     inputs:
       top_talks:
-        description: "Number of top intriguing talks to summarize"
+        description: "Number of top intriguing talks to summarize in this pass"
         required: false
-        default: "5"
+        default: "3"
       max_feeds:
-        description: "Number of priority feeds to scan"
+        description: "Number of rotating priority feeds to scan"
         required: false
-        default: "30"
+        default: "24"
+
+concurrency:
+  group: kosh-pages-publish
+  cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
-  curate-and-publish:
+  update-feed:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -33,10 +37,10 @@ jobs:
       - name: Install free ingestion dependencies
         run: pip install -r requirements.txt
 
-      - name: Ensure starter schema and seed exist
-        run: python3 -m backend.seed
+      - name: Hydrate SQLite state from committed docs/data/
+        run: python3 -m backend.site_exporter --hydrate
 
-      - name: Run intrigue discovery, transcript extraction & flagship summarization
+      - name: Scan feeds, filter intriguing talks, fetch transcripts & summarize
         env:
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
@@ -45,13 +49,13 @@ jobs:
           ENABLE_GOOGLE_AI: "false"
         run: |
           python3 -m backend.discovery_engine \
-            --feeds "${{ github.event.inputs.max_feeds || '30' }}" \
-            --top "${{ github.event.inputs.top_talks || '5' }}"
+            --feeds "${{ github.event.inputs.max_feeds || '24' }}" \
+            --top "${{ github.event.inputs.top_talks || '3' }}"
 
       - name: Export updated static site to docs/ for GitHub Pages
         run: python3 -m backend.site_exporter
 
-      - name: Commit & push daily update to main
+      - name: Commit & push 2-hour update to main
         run: |
           git config user.name "kosh-bot"
           git config user.email "kosh-bot@users.noreply.github.com"
@@ -59,6 +63,7 @@ jobs:
           if git diff --cached --quiet; then
             echo "No new changes to publish."
           else
-            git commit -m "daily: update Kosh briefs, patterns & GitHub Pages data"
+            git commit -m "feed: 2-hour Kosh intrigue briefs, patterns & GitHub Pages sync"
+            git pull --rebase origin main
             git push
           fi
