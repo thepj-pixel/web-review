@@ -1,18 +1,26 @@
 {
-  "last_run_at": "2026-12-28T08:25:01Z",
-  "added_today": 251,
-  "added_india": 136,
-  "added_global": 115,
+  "last_run_at": "2026-12-29T08:32:13Z",
+  "added_today": 327,
+  "added_india": 196,
+  "added_global": 131,
   "target_min": 100,
   "target_max": 500,
   "queries_tried": 36,
-  "total_searched_queries": 456,
-  "total_channels": 18809,
-  "total_india": 10110,
-  "total_global": 8699,
+  "total_searched_queries": 492,
+  "total_channels": 19136,
+  "total_india": 10306,
+  "total_global": 8830,
   "needs_attention": false,
   "alert_message": "",
   "history": [
+    {
+      "run_at": "2026-12-29T08:32:13Z",
+      "added_total": 327,
+      "added_india": 196,
+      "added_global": 131,
+      "queries_tried": 36,
+      "needs_attention": false
+    },
     {
       "run_at": "2026-12-28T08:25:01Z",
       "added_total": 251,
@@ -115,14 +123,6 @@
       "added_india": 297,
       "added_global": 203,
       "queries_tried": 18,
-      "needs_attention": false
-    },
-    {
-      "run_at": "2026-12-15T20:32:06Z",
-      "added_total": 500,
-      "added_india": 335,
-      "added_global": 165,
-      "queries_tried": 12,
       "needs_attention": false
     }
   ]
