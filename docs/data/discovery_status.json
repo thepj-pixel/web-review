@@ -1,18 +1,26 @@
 {
-  "last_run_at": "2026-12-30T08:06:01Z",
-  "added_today": 9,
-  "added_india": 7,
-  "added_global": 2,
+  "last_run_at": "2026-12-31T08:07:48Z",
+  "added_today": 473,
+  "added_india": 227,
+  "added_global": 246,
   "target_min": 100,
   "target_max": 500,
   "queries_tried": 36,
-  "total_searched_queries": 528,
-  "total_channels": 19145,
-  "total_india": 10313,
-  "total_global": 8832,
-  "needs_attention": true,
-  "alert_message": "Daily channel discovery found only 9 new unique channels today (target: 100–500) across 36 unexplored queries. Catalog now has 19,145 total channels (10,313 India, 8,832 Global). Add new niches, regional languages, or YouTube discovery topics to keep expanding.",
+  "total_searched_queries": 564,
+  "total_channels": 19618,
+  "total_india": 10540,
+  "total_global": 9078,
+  "needs_attention": false,
+  "alert_message": "",
   "history": [
+    {
+      "run_at": "2026-12-31T08:07:48Z",
+      "added_total": 473,
+      "added_india": 227,
+      "added_global": 246,
+      "queries_tried": 36,
+      "needs_attention": false
+    },
     {
       "run_at": "2026-12-30T08:06:01Z",
       "added_total": 9,
@@ -115,14 +123,6 @@
       "added_india": 420,
       "added_global": 80,
       "queries_tried": 36,
-      "needs_attention": false
-    },
-    {
-      "run_at": "2026-12-17T07:28:26Z",
-      "added_total": 500,
-      "added_india": 320,
-      "added_global": 180,
-      "queries_tried": 18,
       "needs_attention": false
     }
   ]
